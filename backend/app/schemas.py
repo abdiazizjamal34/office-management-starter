@@ -1,7 +1,29 @@
 from datetime import date, datetime
 from decimal import Decimal
-from pydantic import BaseModel, ConfigDict, Field
+from enum import Enum
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from typing import Literal
+
+
+class ServiceCategory(str, Enum):
+    visa = "visa"
+    ticketing = "ticketing"
+    facilitation = "facilitation"
+
+
+class PaymentType(str, Enum):
+    deposit = "deposit"
+    full = "full"
+    partial = "partial"
+    refund = "refund"
+
+
+class PaymentMethod(str, Enum):
+    cash = "cash"
+    bank_transfer = "bank_transfer"
+    card = "card"
+    mobile_money = "mobile_money"
+    other = "other"
 
 
 class LoginInput(BaseModel):
@@ -120,16 +142,30 @@ class StaffOnboardingComplete(BaseModel):
 class ServiceCreate(BaseModel):
     name: str = Field(min_length=2, max_length=150)
     description: str = Field(default="", max_length=3000)
-    price: Decimal = Field(ge=0, max_digits=14, decimal_places=2)
+    category: ServiceCategory = ServiceCategory.facilitation
+    base_price: Decimal = Field(ge=0, max_digits=14, decimal_places=2)
+    # Ticketing-specific (required if category=ticketing)
+    buy_price: Decimal | None = Field(default=None, ge=0, max_digits=14, decimal_places=2)
+    sell_price: Decimal | None = Field(default=None, ge=0, max_digits=14, decimal_places=2)
     estimated_days: int | None = Field(default=None, ge=0)
+
+    @model_validator(mode="after")
+    def validate_ticketing_prices(self) -> "ServiceCreate":
+        if self.category == ServiceCategory.ticketing:
+            if self.buy_price is None or self.sell_price is None:
+                raise ValueError("Ticketing services require buy_price and sell_price")
+            if self.sell_price < self.buy_price:
+                raise ValueError("sell_price must be >= buy_price")
+        return self
 
 
 class ServiceUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=2, max_length=150)
     description: str | None = Field(default=None, max_length=3000)
-    price: Decimal | None = Field(
-        default=None, ge=0, max_digits=14, decimal_places=2
-    )
+    category: ServiceCategory | None = None
+    base_price: Decimal | None = Field(default=None, ge=0, max_digits=14, decimal_places=2)
+    buy_price: Decimal | None = Field(default=None, ge=0, max_digits=14, decimal_places=2)
+    sell_price: Decimal | None = Field(default=None, ge=0, max_digits=14, decimal_places=2)
     estimated_days: int | None = Field(default=None, ge=0)
     is_active: bool | None = None
 
@@ -155,13 +191,25 @@ class ServiceOutput(BaseModel):
     id: int
     name: str
     description: str
-    price: Decimal
-    currency: str
+    category: ServiceCategory
+    base_price: Decimal
+    currency: str = "ETB"
+    buy_price: Decimal | None = None
+    sell_price: Decimal | None = None
+    commission: Decimal | None = None  # computed: sell_price - buy_price
     estimated_days: int | None
     is_active: bool
     created_at: datetime
     updated_at: datetime
     requirements: list[ServiceRequirementOutput] = Field(default_factory=list)
+
+    model_config = ConfigDict(from_attributes=True)
+
+    @property
+    def computed_commission(self) -> Decimal | None:
+        if self.buy_price is not None and self.sell_price is not None:
+            return self.sell_price - self.buy_price
+        return None
 
 
 
@@ -188,6 +236,105 @@ class ServiceRequestCreate(BaseModel):
     service_id: int
     assigned_to: int | None = None
     notes: str = Field(default="", max_length=3000)
+    # Quoted price at creation (overrides service base_price)
+    quoted_price: Decimal = Field(gt=0, max_digits=14, decimal_places=2)
+    # Ticketing-specific (required if service.category == ticketing)
+    from_city: str | None = Field(default=None, max_length=100)
+    to_city: str | None = Field(default=None, max_length=100)
+
+
+class ServiceRequestTicketingUpdate(BaseModel):
+    # Called when ticket is secured
+    ticket_number: str = Field(min_length=1, max_length=50)
+    buy_price: Decimal = Field(gt=0, max_digits=14, decimal_places=2)
+    sell_price: Decimal = Field(gt=0, max_digits=14, decimal_places=2)
+    invoice_ref: str | None = Field(default=None, max_length=100)
+
+    @model_validator(mode="after")
+    def validate_prices(self) -> "ServiceRequestTicketingUpdate":
+        if self.sell_price < self.buy_price:
+            raise ValueError("sell_price must be >= buy_price")
+        return self
+
+
+class ServiceRequestOutput(BaseModel):
+    id: int
+    tracking_id: str  # customer phone
+    customer_id: int
+    customer_name_snapshot: str
+    customer_phone_snapshot: str
+    service_id: int
+    service_name_snapshot: str
+    service_category: ServiceCategory
+    quoted_price: Decimal
+    price_snapshot: Decimal  # legacy, equals quoted_price at creation
+    currency: str
+    status: str
+    notes: str
+    # Ticketing fields
+    from_city: str | None = None
+    to_city: str | None = None
+    ticket_number: str | None = None
+    invoice_ref: str | None = None
+    buy_price: Decimal | None = None
+    sell_price: Decimal | None = None
+    commission: Decimal | None = None  # computed
+    # Progress
+    assigned_to: int | None = None
+    assignee_name: str | None = None
+    created_by: int
+    creator_name: str
+    created_at: datetime
+    updated_at: datetime
+    completed_at: datetime | None = None
+    # Aggregated
+    total_paid: Decimal = Decimal("0")
+    balance_due: Decimal = Decimal("0")
+    requirements: list[ServiceRequirementOutput] = Field(default_factory=list)
+
+    model_config = ConfigDict(from_attributes=True)
+
+    @property
+    def computed_commission(self) -> Decimal | None:
+        if self.buy_price is not None and self.sell_price is not None:
+            return self.sell_price - self.buy_price
+        return None
+
+
+class ServiceRequestPaymentCreate(BaseModel):
+    amount: Decimal = Field(gt=0, max_digits=14, decimal_places=2)
+    payment_type: PaymentType
+    payment_method: PaymentMethod = PaymentMethod.cash
+    reference: str | None = Field(default=None, max_length=100)
+    received_at: datetime | None = None  # defaults to now
+
+
+class ServiceRequestPaymentOutput(BaseModel):
+    id: int
+    request_id: int
+    amount: Decimal
+    currency: str
+    payment_type: PaymentType
+    payment_method: PaymentMethod
+    reference: str | None = None
+    received_at: datetime
+    recorded_by: int | None = None
+    recorder_name: str | None = None
+    created_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class ServiceRequestFinancialSummary(BaseModel):
+    request_id: int
+    quoted_price: Decimal
+    total_paid: Decimal
+    balance_due: Decimal
+    service_category: ServiceCategory
+    # Ticketing-specific
+    buy_price: Decimal | None = None
+    sell_price: Decimal | None = None
+    commission: Decimal | None = None
 
 
 class ServiceRequestStatusUpdate(BaseModel):

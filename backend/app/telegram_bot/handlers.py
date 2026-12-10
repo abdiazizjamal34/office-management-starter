@@ -33,6 +33,9 @@ BTN_ADD_CUSTOMER = "Add Customer"
 BTN_LIST_REQUESTS = "List Requests"
 BTN_CREATE_REQUEST = "Create Request"
 BTN_UPDATE_REQUEST = "Update Request Status"
+BTN_VIEW_PROGRESS = "View Progress"
+BTN_RECORD_PAYMENT = "Record Payment"
+BTN_TICKET_DETAILS = "Record Ticket Details"
 BTN_VIEW_SERVICES = "View Services"
 BTN_ADD_SERVICE = "Add Service"
 BTN_EDIT_SERVICE = "Edit Service"
@@ -354,39 +357,74 @@ async def show_service_catalogue(
         await message.reply_text("No active services are currently available.")
         return
 
-    await message.reply_text(
-        "OUR AVAILABLE SERVICES\n\n"
-        "Select a service below to view its details."
-    )
+    # Group by category
+    categories = {
+        "visa": [],
+        "ticketing": [],
+        "facilitation": [],
+    }
+    for svc in services:
+        cat = svc.get("category", "facilitation")
+        if cat in categories:
+            categories[cat].append(svc)
 
-    # Each service is displayed as an individual card/message.
-    for service in services[:20]:
-        service_id = service.get("id")
-        name = service.get("name", "Unnamed service")
-        price = service.get("price", "Not specified")
-        currency = service.get("currency", "ETB")
-        description = service.get("description") or "No description available."
-        days = service.get("estimated_days")
+    category_labels = {
+        "visa": "🛂 VISA SERVICES",
+        "ticketing": "✈️ TICKETING SERVICES",
+        "facilitation": "📋 FACILITATION SERVICES",
+    }
 
-        estimated_time = (
-            f"{days} days" if days is not None else "To be confirmed"
-        )
-
-        keyboard = InlineKeyboardMarkup([[
-            InlineKeyboardButton(
-                "View Service Details",
-                callback_data=f"svc:view:{service_id}",
-            )
-        ]])
+    for cat, cat_services in categories.items():
+        if not cat_services:
+            continue
 
         await message.reply_text(
-            f"**{name}**\n\n"
-            f"Price: {price} {currency}\n"
-            f"Estimated time: {estimated_time}\n\n"
-            f"{description}",
-            reply_markup=keyboard,
-            parse_mode="Markdown",
+            f"{category_labels[cat]}\n"
+            f"{'─' * 30}"
         )
+
+        for service in cat_services[:15]:
+            service_id = service.get("id")
+            name = service.get("name", "Unnamed service")
+            description = service.get("description") or "No description available."
+            days = service.get("estimated_days")
+            category = service.get("category", "facilitation")
+
+            estimated_time = (
+                f"{days} days" if days is not None else "To be confirmed"
+            )
+
+            # Build price display based on category
+            if category == "ticketing":
+                buy_price = service.get("buy_price")
+                sell_price = service.get("sell_price")
+                commission = None
+                if buy_price is not None and sell_price is not None:
+                    commission = Decimal(str(sell_price)) - Decimal(str(buy_price))
+                price_text = (
+                    f"Buy: {buy_price} ETB\n"
+                    f"Sell: {sell_price} ETB\n"
+                    f"Commission: {commission} ETB"
+                )
+            else:
+                base_price = service.get("base_price", service.get("price", 0))
+                price_text = f"Price: {base_price} ETB"
+
+            keyboard = InlineKeyboardMarkup([[
+                InlineKeyboardButton(
+                    "View Details",
+                    callback_data=f"svc:view:{service_id}",
+                )
+            ]])
+
+            await message.reply_text(
+                f"**{name}**\n\n"
+                f"{price_text}\n"
+                f"Estimated time: {estimated_time}\n\n"
+                f"{description}",
+                reply_markup=keyboard,
+                parse_mode="Markdown",
+            )
 
 
 async def show_service_requests(message, api: PlatformAPI, telegram_id: int) -> None:
@@ -456,9 +494,24 @@ async def show_service_request_details(
     customer_id = req.get("customer_id") or "Not available"
     service_name = req.get("service_name_snapshot") or "Unknown service"
     phone = req.get("customer_phone_snapshot") or req.get("tracking_id") or "Not available"
-    price = req.get("price_snapshot", "Not available")
+    quoted_price = req.get("quoted_price", req.get("price_snapshot", "Not available"))
     currency = req.get("currency") or "ETB"
     assigned_to = req.get("assignee_name") or "Unassigned"
+    status = req.get("status", "unknown")
+    service_category = req.get("service_category", "facilitation")
+
+    # Ticketing fields
+    ticket_number = req.get("ticket_number")
+    from_city = req.get("from_city")
+    to_city = req.get("to_city")
+    buy_price = req.get("buy_price")
+    sell_price = req.get("sell_price")
+    invoice_ref = req.get("invoice_ref")
+    commission = req.get("commission")
+
+    # Financials
+    total_paid = req.get("total_paid", 0)
+    balance_due = req.get("balance_due", 0)
 
     profile = await api.get_bot_context(telegram_id)
     action_buttons = [
@@ -471,21 +524,70 @@ async def show_service_request_details(
                 callback_data=f"svc:requpdate:{req.get('id', request_id)}",
             )
         )
+    # Add ticketing button for ticketing services
+    if service_category == "ticketing" and has_permission(profile, "requests.manage_ticketing"):
+        if not ticket_number:
+            action_buttons.append(
+                InlineKeyboardButton(
+                    "Record Ticket Details",
+                    callback_data=f"svc:ticketdetails:{request_id}",
+                )
+            )
+    # Payment button
+    if has_permission(profile, "requests.manage_payments"):
+        action_buttons.append(
+            InlineKeyboardButton(
+                "Record Payment",
+                callback_data=f"svc:payment:{request_id}",
+            )
+        )
+    # Progress button
+    if has_permission(profile, "requests.read"):
+        action_buttons.append(
+            InlineKeyboardButton(
+                "View Progress",
+                callback_data=f"svc:progress:{request_id}",
+            )
+        )
+
     keyboard = InlineKeyboardMarkup([action_buttons])
 
+    # Build details text
+    lines = [
+        f"SERVICE REQUEST DETAILS #{req.get('id', request_id)}\n",
+        f"Customer: {customer_name}",
+        f"Customer ID: {customer_id}",
+        f"Phone: {phone}",
+        f"Service: {service_name}",
+        f"Category: {service_category.title()}",
+        f"Status: {status}",
+        f"Quoted Price: {quoted_price} {currency}",
+    ]
+
+    if service_category == "ticketing":
+        lines.append(f"Route: {from_city or 'N/A'} → {to_city or 'N/A'}")
+        if ticket_number:
+            lines.append(f"Ticket #: {ticket_number}")
+            lines.append(f"Invoice Ref: {invoice_ref or 'N/A'}")
+            lines.append(f"Buy Price: {buy_price} ETB")
+            lines.append(f"Sell Price: {sell_price} ETB")
+            if commission is not None:
+                lines.append(f"Commission: {commission} ETB")
+        else:
+            lines.append("Ticket details: Not recorded yet")
+
+    lines.extend([
+        f"Total Paid: {total_paid} ETB",
+        f"Balance Due: {balance_due} ETB",
+        f"Assigned to: {assigned_to}",
+        f"Created: {format_request_datetime(req.get('created_at'))}",
+        f"Notes: {req.get('notes') or 'None'}\n",
+        "STATUS HISTORY",
+        ("\n".join(history_lines) if history_lines else "No status history."),
+    ])
+
     await message.reply_text(
-        f"SERVICE REQUEST DETAILS #{req.get('id', request_id)}\n\n"
-        f"Customer: {customer_name}\n"
-        f"Customer ID: {customer_id}\n"
-        f"Phone: {phone}\n"
-        f"Service: {service_name}\n"
-        f"Status: {req.get('status', 'unknown')}\n"
-        f"Price: {price} {currency}\n"
-        f"Assigned to: {assigned_to}\n"
-        f"Created: {format_request_datetime(req.get('created_at'))}\n"
-        f"Notes: {req.get('notes') or 'None'}\n\n"
-        "STATUS HISTORY\n"
-        + ("\n".join(history_lines) if history_lines else "No status history."),
+        "\n".join(lines),
         reply_markup=keyboard,
     )
 
@@ -820,13 +922,18 @@ async def handle_text(
         ):
             await message.reply_text("You do not have permission to view requests.")
             return
+        rows = [
+            [BTN_LIST_REQUESTS],
+            [BTN_CREATE_REQUEST],
+            [BTN_UPDATE_REQUEST],
+        ]
+        if has_permission(profile, "requests.read"):
+            rows.append([BTN_VIEW_PROGRESS])
+        if has_permission(profile, "requests.manage_payments"):
+            rows.append([BTN_RECORD_PAYMENT])
         await message.reply_text(
             "Choose a service-request operation.",
-            reply_markup=submenu_keyboard([
-                [BTN_LIST_REQUESTS],
-                [BTN_CREATE_REQUEST],
-                [BTN_UPDATE_REQUEST],
-            ]),
+            reply_markup=submenu_keyboard(rows),
         )
         return
 
@@ -858,6 +965,28 @@ async def handle_text(
         context.user_data["flow"] = "request_update_id"
         await message.reply_text(
             "Enter the service request ID you want to update.",
+            reply_markup=navigation_keyboard(),
+        )
+        return
+
+    if text == BTN_VIEW_PROGRESS:
+        if not has_permission(profile, "requests.read"):
+            await message.reply_text("You do not have permission to view progress.")
+            return
+        context.user_data["flow"] = "progress_request_id"
+        await message.reply_text(
+            "Enter the service request ID to view progress:",
+            reply_markup=navigation_keyboard(),
+        )
+        return
+
+    if text == BTN_RECORD_PAYMENT:
+        if not has_permission(profile, "requests.manage_payments"):
+            await message.reply_text("You do not have permission to record payments.")
+            return
+        context.user_data["flow"] = "payment_request_id"
+        await message.reply_text(
+            "Enter the service request ID to record payment:",
             reply_markup=navigation_keyboard(),
         )
         return
@@ -993,6 +1122,23 @@ async def service_callback(
             estimated_time = (
                 f"{days} days" if days is not None else "To be confirmed"
             )
+            category = service.get("category", "facilitation")
+
+            # Build price display based on category
+            if category == "ticketing":
+                buy_price = service.get("buy_price")
+                sell_price = service.get("sell_price")
+                commission = None
+                if buy_price is not None and sell_price is not None:
+                    commission = Decimal(str(sell_price)) - Decimal(str(buy_price))
+                price_text = (
+                    f"Buy Price: {buy_price} ETB\n"
+                    f"Sell Price: {sell_price} ETB\n"
+                    f"Commission: {commission} ETB"
+                )
+            else:
+                base_price = service.get("base_price", service.get("price", 0))
+                price_text = f"Base Price: {base_price} ETB"
 
             keyboard = InlineKeyboardMarkup([
                 [
@@ -1012,8 +1158,8 @@ async def service_callback(
             await query.message.reply_text(
                 f"SERVICE DETAILS\n\n"
                 f"Service: {service.get('name')}\n"
-                f"Price: {service.get('price')} "
-                f"{service.get('currency', 'ETB')}\n"
+                f"Category: {category.title()}\n"
+                f"{price_text}\n"
                 f"Estimated completion: {estimated_time}\n\n"
                 f"Description:\n"
                 f"{service.get('description') or 'No description available.'}",
@@ -1034,6 +1180,7 @@ async def service_callback(
                 await query.message.reply_text("This service is no longer available.")
                 return
             context.user_data["request_service_name"] = selected_service.get("name")
+            context.user_data["request_service_category"] = selected_service.get("category", "facilitation")
 
             profile = await api.get_bot_context(telegram_id)
             if not has_permission(profile, "requests.manage"):
@@ -1102,13 +1249,19 @@ async def service_callback(
                 )
                 if selected_service:
                     context.user_data["request_service_name"] = selected_service.get("name")
+                    context.user_data["request_service_category"] = selected_service.get("category", "facilitation")
             context.user_data["request_customer_id"] = customer_id
-            context.user_data["flow"] = "request_notes"
-
+            
+            # Ask for quoted price first
+            context.user_data["flow"] = "request_quoted_price"
+            service_category = context.user_data.get("request_service_category", "facilitation")
+            
             await query.message.reply_text(
                 "CUSTOMER SELECTED\n\n"
-                f"Customer ID: {customer_id}\n\n"
-                "Enter request notes, or send - to leave them empty.",
+                f"Customer ID: {customer_id}\n"
+                f"Service: {context.user_data.get('request_service_name')}\n"
+                f"Category: {service_category.title()}\n\n"
+                "Enter the quoted price for this request (in ETB):",
                 reply_markup=navigation_keyboard(),
             )
             return
@@ -1153,8 +1306,11 @@ async def service_callback(
             customer_id = context.user_data.get("request_customer_id")
             service_id = context.user_data.get("request_service_id")
             notes = context.user_data.get("request_notes_pending", "")
+            quoted_price = context.user_data.get("request_quoted_price")
+            from_city = context.user_data.get("request_from_city")
+            to_city = context.user_data.get("request_to_city")
 
-            if not customer_id or not service_id:
+            if not customer_id or not service_id or not quoted_price:
                 await query.message.reply_text(
                     "Your request session has expired. Please start again."
                 )
@@ -1164,13 +1320,20 @@ async def service_callback(
                 telegram_id,
                 customer_id,
                 service_id,
+                quoted_price=quoted_price,
                 notes=notes,
+                from_city=from_city,
+                to_city=to_city,
             )
 
             for key in (
                 "request_customer_id",
                 "request_service_id",
                 "request_service_name",
+                "request_service_category",
+                "request_quoted_price",
+                "request_from_city",
+                "request_to_city",
                 "request_notes_pending",
                 "customer_creation_for_request",
                 "new_customer_name",
@@ -1182,7 +1345,7 @@ async def service_callback(
                 "SERVICE REQUEST CREATED SUCCESSFULLY!\n\n"
                 f"Request ID: {result.get('id')}\n"
                 f"Tracking ID: {result.get('tracking_id')}\n"
-                f"Price: {result.get('price_snapshot')} "
+                f"Quoted Price: {result.get('quoted_price')} "
                 f"{result.get('currency')}\n"
                 f"Status: {result.get('status')}"
             )
@@ -1194,6 +1357,10 @@ async def service_callback(
                 "request_customer_id",
                 "request_service_id",
                 "request_service_name",
+                "request_service_category",
+                "request_quoted_price",
+                "request_from_city",
+                "request_to_city",
                 "request_notes_pending",
                 "flow",
             ):
@@ -1202,6 +1369,104 @@ async def service_callback(
             await query.message.reply_text(
                 "Service request cancelled. No request was created."
             )
+            return
+
+        # Record ticket details for ticketing service
+        if parts[1] == "ticketdetails":
+            request_id = int(parts[2])
+            profile = await api.get_bot_context(telegram_id)
+            if not has_permission(profile, "requests.manage_ticketing"):
+                await query.message.reply_text(
+                    "You do not have permission to record ticket details."
+                )
+                return
+
+            context.user_data["ticket_request_id"] = request_id
+            context.user_data["flow"] = "ticket_number"
+            
+            await query.message.reply_text(
+                "RECORD TICKET DETAILS\n\n"
+                "Enter the ticket number:",
+                reply_markup=navigation_keyboard(),
+            )
+            return
+
+        # Record payment for service request
+        if parts[1] == "payment":
+            request_id = int(parts[2])
+            profile = await api.get_bot_context(telegram_id)
+            if not has_permission(profile, "requests.manage_payments"):
+                await query.message.reply_text(
+                    "You do not have permission to record payments."
+                )
+                return
+
+            context.user_data["payment_request_id"] = request_id
+            context.user_data["flow"] = "payment_amount"
+            
+            await query.message.reply_text(
+                "RECORD PAYMENT\n\n"
+                "Enter the payment amount (in ETB):",
+                reply_markup=navigation_keyboard(),
+            )
+            return
+
+        # View progress timeline
+        if parts[1] == "progress":
+            request_id = int(parts[2])
+            profile = await api.get_bot_context(telegram_id)
+            if not has_permission(profile, "requests.read"):
+                await query.message.reply_text(
+                    "You do not have permission to view progress."
+                )
+                return
+
+            progress = await api.get_service_request_progress(telegram_id, request_id)
+            
+            # Format timeline for display
+            timeline = progress.get("timeline", [])
+            financials = progress.get("financials", {})
+            
+            lines = [
+                f"PROGRESS TIMELINE - Request #{request_id}\n",
+                f"Service: {progress.get('request', {}).get('service_name_snapshot', 'N/A')}",
+                f"Category: {progress.get('service_category', 'N/A').title()}",
+                f"Status: {progress.get('request', {}).get('status', 'N/A')}",
+                f"Quoted: {financials.get('quoted_price', 0)} ETB",
+                f"Paid: {financials.get('total_paid', 0)} ETB",
+                f"Due: {financials.get('balance_due', 0)} ETB",
+            ]
+            
+            if financials.get("commission"):
+                lines.append(f"Commission: {financials['commission']} ETB")
+            
+            lines.append("\nTIMELINE:")
+            
+            for event in timeline[:30]:  # Limit to 30 events
+                ts = format_request_datetime(event.get("timestamp"))
+                lines.append(f"\n{ts} - {event.get('title', 'Event')}")
+                if event.get("type") == "requirement":
+                    lines.append(f"  ✓ {event.get('description', '')}")
+                elif event.get("type") == "ticketing":
+                    lines.append(f"  Ticket: {event.get('ticket_number')}")
+                    lines.append(f"  Route: {event.get('from_city')} → {event.get('to_city')}")
+                    lines.append(f"  Buy: {event.get('buy_price')} | Sell: {event.get('sell_price')}")
+                    if event.get("commission"):
+                        lines.append(f"  Commission: {event.get('commission')}")
+                elif event.get("type") == "payment":
+                    lines.append(f"  {event.get('method', '').title()}: {event.get('amount')} ETB")
+                    if event.get("reference"):
+                        lines.append(f"  Ref: {event.get('reference')}")
+                elif event.get("type") == "status_change":
+                    lines.append(f"  By: {event.get('changed_by')}")
+                    if event.get("note"):
+                        lines.append(f"  Note: {event.get('note')}")
+                elif event.get("type") == "income_entry":
+                    lines.append(f"  Income: {event.get('amount')} ETB ({event.get('category')})")
+                elif event.get("type") == "expense_entry":
+                    lines.append(f"  Expense: {event.get('amount')} ETB ({event.get('category')})")
+            
+            await query.message.reply_text("\n".join(lines))
             return
 
     except ValueError:
@@ -1716,6 +1981,30 @@ async def continue_flow(
                 return
 
             context.user_data["new_service_name"] = value
+            context.user_data["flow"] = "service_category"
+
+            await message.reply_text(
+                "SERVICE CATEGORY\n\n"
+                "Choose the service category:",
+                reply_markup=submenu_keyboard([
+                    ["Visa"],
+                    ["Ticketing"],
+                    ["Facilitation"],
+                ]),
+            )
+            return
+
+        if flow == "service_category":
+            category_map = {
+                "Visa": "visa",
+                "Ticketing": "ticketing",
+                "Facilitation": "facilitation",
+            }
+            category = category_map.get(value)
+            if not category:
+                await message.reply_text("Choose a category using the buttons.")
+                return
+            context.user_data["new_service_category"] = category
             context.user_data["flow"] = "service_description"
 
             await message.reply_text(
@@ -1735,24 +2024,24 @@ async def continue_flow(
             context.user_data["new_service_description"] = (
                 "" if value == "-" else value
             )
-            context.user_data["flow"] = "service_price"
+            context.user_data["flow"] = "service_base_price"
 
             await message.reply_text(
-                "SERVICE PRICE\n\n"
-                "Enter the service price in ETB.\n"
-                "Example: 290 or 450.50"
+                "BASE PRICE\n\n"
+                "Enter the base price in ETB.\n"
+                "Example: 290 or 450.50",
             )
             return
 
-        if flow == "service_price":
+        if flow == "service_base_price":
             try:
-                price = Decimal(value)
+                base_price = Decimal(value)
 
                 if (
-                    not price.is_finite()
-                    or price < 0
-                    or price.as_tuple().exponent < -2
-                    or len(price.as_tuple().digits) > 14
+                    not base_price.is_finite()
+                    or base_price < 0
+                    or base_price.as_tuple().exponent < -2
+                    or len(base_price.as_tuple().digits) > 14
                 ):
                     raise InvalidOperation
 
@@ -1763,13 +2052,88 @@ async def continue_flow(
                 )
                 return
 
-            context.user_data["new_service_price"] = str(price)
+            context.user_data["new_service_base_price"] = str(base_price)
+            category = context.user_data.get("new_service_category", "facilitation")
+
+            if category == "ticketing":
+                context.user_data["flow"] = "service_buy_price"
+                await message.reply_text(
+                    "TICKETING SERVICE - BUY PRICE\n\n"
+                    "Enter the buy price (what airline charges) in ETB:",
+                )
+            else:
+                context.user_data["flow"] = "service_estimated_days"
+                await message.reply_text(
+                    "ESTIMATED COMPLETION TIME\n\n"
+                    "How many days will this service take?\n"
+                    "Enter a whole number, or send - if unknown.",
+                )
+            return
+
+        if flow == "service_buy_price":
+            try:
+                buy_price = Decimal(value)
+
+                if (
+                    not buy_price.is_finite()
+                    or buy_price < 0
+                    or buy_price.as_tuple().exponent < -2
+                    or len(buy_price.as_tuple().digits) > 14
+                ):
+                    raise InvalidOperation
+
+            except InvalidOperation:
+                await message.reply_text(
+                    "Invalid price. Enter a non-negative amount "
+                    "with up to 2 decimal places."
+                )
+                return
+
+            context.user_data["new_service_buy_price"] = str(buy_price)
+            context.user_data["flow"] = "service_sell_price"
+
+            await message.reply_text(
+                "TICKETING SERVICE - SELL PRICE\n\n"
+                "Enter the sell price (what customer pays) in ETB:",
+            )
+            return
+
+        if flow == "service_sell_price":
+            try:
+                sell_price = Decimal(value)
+
+                if (
+                    not sell_price.is_finite()
+                    or sell_price < 0
+                    or sell_price.as_tuple().exponent < -2
+                    or len(sell_price.as_tuple().digits) > 14
+                ):
+                    raise InvalidOperation
+
+                buy_price = Decimal(context.user_data.get("new_service_buy_price", "0"))
+                if sell_price < buy_price:
+                    await message.reply_text(
+                        f"Sell price must be >= buy price ({buy_price} ETB). "
+                        f"Enter a valid sell price."
+                    )
+                    return
+
+            except InvalidOperation:
+                await message.reply_text(
+                    "Invalid price. Enter a non-negative amount "
+                    "with up to 2 decimal places."
+                )
+                return
+
+            context.user_data["new_service_sell_price"] = str(sell_price)
+            commission = sell_price - buy_price
             context.user_data["flow"] = "service_estimated_days"
 
             await message.reply_text(
+                f"Commission: {commission} ETB\n\n"
                 "ESTIMATED COMPLETION TIME\n\n"
                 "How many days will this service take?\n"
-                "Enter a whole number, or send - if unknown."
+                "Enter a whole number, or send - if unknown.",
             )
             return
 
@@ -1795,23 +2159,44 @@ async def continue_flow(
                     telegram_id=telegram_id,
                     name=context.user_data["new_service_name"],
                     description=context.user_data["new_service_description"],
-                    price=context.user_data["new_service_price"],
+                    category=context.user_data.get("new_service_category", "facilitation"),
+                    base_price=context.user_data["new_service_base_price"],
+                    buy_price=context.user_data.get("new_service_buy_price"),
+                    sell_price=context.user_data.get("new_service_sell_price"),
                     estimated_days=estimated_days,
                 )
 
             except Exception:
                 raise
 
-            context.user_data.pop("new_service_name", None)
-            context.user_data.pop("new_service_description", None)
-            context.user_data.pop("new_service_price", None)
-            context.user_data.pop("flow", None)
+            for key in (
+                "new_service_name",
+                "new_service_category",
+                "new_service_description",
+                "new_service_base_price",
+                "new_service_buy_price",
+                "new_service_sell_price",
+                "flow",
+            ):
+                context.user_data.pop(key, None)
+
+            # Format response based on category
+            category = result.get("category", "facilitation")
+            if category == "ticketing":
+                price_text = (
+                    f"Buy: {result.get('buy_price')} ETB\n"
+                    f"Sell: {result.get('sell_price')} ETB\n"
+                    f"Commission: {Decimal(str(result.get('sell_price', 0))) - Decimal(str(result.get('buy_price', 0)))} ETB"
+                )
+            else:
+                price_text = f"Base Price: {result.get('base_price', result.get('price', 0))} ETB"
 
             await message.reply_text(
                 "SERVICE CREATED SUCCESSFULLY!\n\n"
                 f"Service ID: {result.get('id')}\n"
                 f"Name: {result.get('name')}\n"
-                f"Price: {result.get('price')} {result.get('currency', 'ETB')}\n"
+                f"Category: {category.title()}\n"
+                f"{price_text}\n"
                 f"Estimated days: "
                 f"{result.get('estimated_days') if result.get('estimated_days') is not None else 'Not specified'}"
             )
@@ -1986,6 +2371,364 @@ async def continue_flow(
             await show_main_menu(update, context)
             return
 
+        # ===== NEW FLOWS FOR QUOTED PRICE & TICKETING =====
+
+        if flow == "request_quoted_price":
+            try:
+                quoted_price = Decimal(value)
+                if quoted_price <= 0:
+                    raise InvalidOperation
+                context.user_data["request_quoted_price"] = str(quoted_price)
+            except (InvalidOperation, ValueError):
+                await message.reply_text("Invalid price. Enter a positive amount in ETB.")
+                return
+
+            service_category = context.user_data.get("request_service_category", "facilitation")
+            if service_category == "ticketing":
+                context.user_data["flow"] = "request_from_city"
+                await message.reply_text(
+                    "TICKETING SERVICE\n\n"
+                    "Enter the departure city (from):",
+                    reply_markup=navigation_keyboard(),
+                )
+            else:
+                context.user_data["flow"] = "request_notes"
+                await message.reply_text(
+                    "Enter request notes, or send - to leave them empty.",
+                    reply_markup=navigation_keyboard(),
+                )
+            return
+
+        if flow == "request_from_city":
+            if len(value) < 2 or len(value) > 100:
+                await message.reply_text("Enter a valid city name (2-100 characters).")
+                return
+            context.user_data["request_from_city"] = value.strip()
+            context.user_data["flow"] = "request_to_city"
+            await message.reply_text(
+                "Enter the destination city (to):",
+                reply_markup=navigation_keyboard(),
+            )
+            return
+
+        if flow == "request_to_city":
+            if len(value) < 2 or len(value) > 100:
+                await message.reply_text("Enter a valid city name (2-100 characters).")
+                return
+            context.user_data["request_to_city"] = value.strip()
+            context.user_data["flow"] = "request_notes"
+            await message.reply_text(
+                "Enter request notes, or send - to leave them empty.",
+                reply_markup=navigation_keyboard(),
+            )
+            return
+
+        # ===== TICKET DETAILS FLOW =====
+
+        if flow == "ticket_number":
+            if len(value) < 1 or len(value) > 50:
+                await message.reply_text("Enter a valid ticket number (1-50 characters).")
+                return
+            context.user_data["ticket_number"] = value.strip()
+            context.user_data["flow"] = "ticket_buy_price"
+            await message.reply_text(
+                "Enter the BUY price (what airline charges us) in ETB:",
+                reply_markup=navigation_keyboard(),
+            )
+            return
+
+        if flow == "ticket_buy_price":
+            try:
+                buy_price = Decimal(value)
+                if buy_price <= 0:
+                    raise InvalidOperation
+                context.user_data["ticket_buy_price"] = str(buy_price)
+            except (InvalidOperation, ValueError):
+                await message.reply_text("Invalid price. Enter a positive amount in ETB.")
+                return
+            context.user_data["flow"] = "ticket_sell_price"
+            await message.reply_text(
+                "Enter the SELL price (what customer pays) in ETB:",
+                reply_markup=navigation_keyboard(),
+            )
+            return
+
+        if flow == "ticket_sell_price":
+            try:
+                sell_price = Decimal(value)
+                if sell_price <= 0:
+                    raise InvalidOperation
+                buy_price = Decimal(context.user_data.get("ticket_buy_price", "0"))
+                if sell_price < buy_price:
+                    await message.reply_text(
+                        f"Sell price must be >= buy price ({buy_price} ETB). "
+                        f"Enter a valid sell price."
+                    )
+                    return
+                context.user_data["ticket_sell_price"] = str(sell_price)
+                commission = sell_price - buy_price
+            except (InvalidOperation, ValueError):
+                await message.reply_text("Invalid price. Enter a positive amount in ETB.")
+                return
+            context.user_data["flow"] = "ticket_invoice_ref"
+            await message.reply_text(
+                f"Commission: {commission} ETB\n\n"
+                "Enter invoice/reference number, or send - to skip:",
+                reply_markup=navigation_keyboard(),
+            )
+            return
+
+        if flow == "ticket_invoice_ref":
+            invoice_ref = None if value == "-" else value.strip()
+            request_id = context.user_data.get("ticket_request_id")
+            ticket_number = context.user_data.get("ticket_number")
+            buy_price = context.user_data.get("ticket_buy_price")
+            sell_price = context.user_data.get("ticket_sell_price")
+
+            if not all([request_id, ticket_number, buy_price, sell_price]):
+                await message.reply_text("Session expired. Please start again.")
+                context.user_data.pop("flow", None)
+                return
+
+            result = await api.update_service_request_ticketing(
+                telegram_id,
+                request_id,
+                ticket_number,
+                buy_price,
+                sell_price,
+                invoice_ref,
+            )
+
+            commission = Decimal(sell_price) - Decimal(buy_price)
+            for key in (
+                "ticket_request_id",
+                "ticket_number",
+                "ticket_buy_price",
+                "ticket_sell_price",
+                "flow",
+            ):
+                context.user_data.pop(key, None)
+
+            await message.reply_text(
+                "TICKET DETAILS RECORDED SUCCESSFULLY!\n\n"
+                f"Ticket #: {ticket_number}\n"
+                f"Buy Price: {buy_price} ETB\n"
+                f"Sell Price: {sell_price} ETB\n"
+                f"Commission: {commission} ETB\n"
+                f"Invoice Ref: {invoice_ref or 'N/A'}"
+            )
+            await show_main_menu(update, context)
+            return
+
+        # ===== PAYMENT FLOW =====
+
+        if flow == "payment_amount":
+            try:
+                amount = Decimal(value)
+                if amount <= 0:
+                    raise InvalidOperation
+                context.user_data["payment_amount"] = str(amount)
+            except (InvalidOperation, ValueError):
+                await message.reply_text("Invalid amount. Enter a positive amount in ETB.")
+                return
+
+            context.user_data["flow"] = "payment_type"
+            await message.reply_text(
+                "Select payment type:",
+                reply_markup=submenu_keyboard([
+                    ["Deposit", "Full"],
+                    ["Partial", "Refund"],
+                ]),
+            )
+            return
+
+        if flow == "payment_type":
+            payment_type_map = {
+                "Deposit": "deposit",
+                "Full": "full",
+                "Partial": "partial",
+                "Refund": "refund",
+            }
+            payment_type = payment_type_map.get(value)
+            if not payment_type:
+                await message.reply_text("Choose a payment type using the buttons.")
+                return
+            context.user_data["payment_type"] = payment_type
+            context.user_data["flow"] = "payment_method"
+            await message.reply_text(
+                "Select payment method:",
+                reply_markup=submenu_keyboard([
+                    ["Cash", "Bank Transfer"],
+                    ["Card", "Mobile Money"],
+                    ["Other"],
+                ]),
+            )
+            return
+
+        if flow == "payment_method":
+            payment_method_map = {
+                "Cash": "cash",
+                "Bank Transfer": "bank_transfer",
+                "Card": "card",
+                "Mobile Money": "mobile_money",
+                "Other": "other",
+            }
+            payment_method = payment_method_map.get(value)
+            if not payment_method:
+                await message.reply_text("Choose a payment method using the buttons.")
+                return
+            context.user_data["payment_method"] = payment_method
+            context.user_data["flow"] = "payment_reference"
+            await message.reply_text(
+                "Enter payment reference (invoice #, transaction ID, etc.), or send - to skip:",
+                reply_markup=navigation_keyboard(),
+            )
+            return
+
+        if flow == "payment_reference":
+            reference = None if value == "-" else value.strip()
+            request_id = context.user_data.get("payment_request_id")
+            amount = context.user_data.get("payment_amount")
+            payment_type = context.user_data.get("payment_type")
+            payment_method = context.user_data.get("payment_method")
+
+            if not all([request_id, amount, payment_type, payment_method]):
+                await message.reply_text("Session expired. Please start again.")
+                context.user_data.pop("flow", None)
+                return
+
+            result = await api.create_service_request_payment(
+                telegram_id,
+                request_id,
+                amount,
+                payment_type,
+                payment_method,
+                reference,
+            )
+
+            for key in (
+                "payment_request_id",
+                "payment_amount",
+                "payment_type",
+                "payment_method",
+                "flow",
+            ):
+                context.user_data.pop(key, None)
+
+            await message.reply_text(
+                "PAYMENT RECORDED SUCCESSFULLY!\n\n"
+                f"Amount: {amount} ETB\n"
+                f"Type: {payment_type.title()}\n"
+                f"Method: {payment_method.replace('_', ' ').title()}\n"
+                f"Reference: {reference or 'N/A'}"
+            )
+            await show_main_menu(update, context)
+            return
+
+        # ===== PROGRESS VIEW FLOW =====
+
+        if flow == "progress_request_id":
+            try:
+                request_id = int(value)
+                if request_id <= 0:
+                    raise ValueError
+            except ValueError:
+                await message.reply_text("Invalid request ID. Enter a valid number.")
+                return
+
+            profile = await load_context(update, context)
+            if not profile or not has_permission(profile, "requests.read"):
+                await message.reply_text("You do not have permission to view progress.")
+                context.user_data.pop("flow", None)
+                return
+
+            api = get_api(context)
+            progress = await api.get_service_request_progress(telegram_id, request_id)
+
+            timeline = progress.get("timeline", [])
+            financials = progress.get("financials", {})
+
+            lines = [
+                f"PROGRESS TIMELINE - Request #{request_id}\n",
+                f"Service: {progress.get('request', {}).get('service_name_snapshot', 'N/A')}",
+                f"Category: {progress.get('service_category', 'N/A').title()}",
+                f"Status: {progress.get('request', {}).get('status', 'N/A')}",
+                f"Quoted: {financials.get('quoted_price', 0)} ETB",
+                f"Paid: {financials.get('total_paid', 0)} ETB",
+                f"Due: {financials.get('balance_due', 0)} ETB",
+            ]
+
+            if financials.get("commission"):
+                lines.append(f"Commission: {financials['commission']} ETB")
+
+            lines.append("\nTIMELINE:")
+
+            for event in timeline[:30]:
+                ts = format_request_datetime(event.get("timestamp"))
+                lines.append(f"\n{ts} - {event.get('title', 'Event')}")
+                if event.get("type") == "requirement":
+                    lines.append(f"  ✓ {event.get('description', '')}")
+                elif event.get("type") == "ticketing":
+                    lines.append(f"  Ticket: {event.get('ticket_number')}")
+                    lines.append(f"  Route: {event.get('from_city')} → {event.get('to_city')}")
+                    lines.append(f"  Buy: {event.get('buy_price')} | Sell: {event.get('sell_price')}")
+                    if event.get("commission"):
+                        lines.append(f"  Commission: {event.get('commission')}")
+                elif event.get("type") == "payment":
+                    lines.append(f"  {event.get('method', '').title()}: {event.get('amount')} ETB")
+                    if event.get("reference"):
+                        lines.append(f"  Ref: {event.get('reference')}")
+                elif event.get("type") == "status_change":
+                    lines.append(f"  By: {event.get('changed_by')}")
+                    if event.get("note"):
+                        lines.append(f"  Note: {event.get('note')}")
+                elif event.get("type") == "income_entry":
+                    lines.append(f"  Income: {event.get('amount')} ETB ({event.get('category')})")
+                elif event.get("type") == "expense_entry":
+                    lines.append(f"  Expense: {event.get('amount')} ETB ({event.get('category')})")
+
+            await message.reply_text("\n".join(lines))
+            await show_main_menu(update, context)
+            return
+
+        # ===== PAYMENT REQUEST ID FLOW =====
+
+        if flow == "payment_request_id":
+            try:
+                request_id = int(value)
+                if request_id <= 0:
+                    raise ValueError
+            except ValueError:
+                await message.reply_text("Invalid request ID. Enter a valid number.")
+                return
+
+            profile = await load_context(update, context)
+            if not profile or not has_permission(profile, "requests.manage_payments"):
+                await message.reply_text("You do not have permission to record payments.")
+                context.user_data.pop("flow", None)
+                return
+
+            # Verify request exists
+            api = get_api(context)
+            try:
+                await api.get_service_request(telegram_id, request_id)
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code == 404:
+                    await message.reply_text("Request not found.")
+                    context.user_data.pop("flow", None)
+                    return
+                raise
+
+            context.user_data["payment_request_id"] = request_id
+            context.user_data["flow"] = "payment_amount"
+
+            await message.reply_text(
+                "RECORD PAYMENT\n\n"
+                "Enter the payment amount (in ETB):",
+                reply_markup=navigation_keyboard(),
+            )
+            return
+
     except ValueError:
         await message.reply_text("Invalid input. Please enter a valid number or value.")
     except httpx.HTTPStatusError as exc:
@@ -2027,3 +2770,191 @@ async def continue_flow(
         logger.exception("Telegram operation failed")
         await message.reply_text("Unable to complete the operation. Please try again.")
         await show_main_menu(update, context)
+
+
+# ===== COMMAND HANDLERS FOR NEW FEATURES =====
+
+async def progress_command(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+) -> None:
+    """Usage: /progress <request_id>"""
+    message = update.effective_message
+    if not message:
+        return
+
+    args = context.args
+    if not args:
+        await message.reply_text(
+            "Usage: /progress <request_id>\n"
+            "Example: /progress 123"
+        )
+        return
+
+    try:
+        request_id = int(args[0])
+    except ValueError:
+        await message.reply_text("Invalid request ID. Must be a number.")
+        return
+
+    telegram_id = get_telegram_id(update)
+    if not telegram_id:
+        return
+
+    profile = await load_context(update, context)
+    if not profile:
+        return
+
+    if not has_permission(profile, "requests.read"):
+        await message.reply_text("You do not have permission to view progress.")
+        return
+
+    api = get_api(context)
+    progress = await api.get_service_request_progress(telegram_id, request_id)
+
+    # Format timeline for display
+    timeline = progress.get("timeline", [])
+    financials = progress.get("financials", {})
+
+    lines = [
+        f"PROGRESS TIMELINE - Request #{request_id}\n",
+        f"Service: {progress.get('request', {}).get('service_name_snapshot', 'N/A')}",
+        f"Category: {progress.get('service_category', 'N/A').title()}",
+        f"Status: {progress.get('request', {}).get('status', 'N/A')}",
+        f"Quoted: {financials.get('quoted_price', 0)} ETB",
+        f"Paid: {financials.get('total_paid', 0)} ETB",
+        f"Due: {financials.get('balance_due', 0)} ETB",
+    ]
+
+    if financials.get("commission"):
+        lines.append(f"Commission: {financials['commission']} ETB")
+
+    lines.append("\nTIMELINE:")
+
+    for event in timeline[:30]:
+        ts = format_request_datetime(event.get("timestamp"))
+        lines.append(f"\n{ts} - {event.get('title', 'Event')}")
+        if event.get("type") == "requirement":
+            lines.append(f"  ✓ {event.get('description', '')}")
+        elif event.get("type") == "ticketing":
+            lines.append(f"  Ticket: {event.get('ticket_number')}")
+            lines.append(f"  Route: {event.get('from_city')} → {event.get('to_city')}")
+            lines.append(f"  Buy: {event.get('buy_price')} | Sell: {event.get('sell_price')}")
+            if event.get("commission"):
+                lines.append(f"  Commission: {event.get('commission')}")
+        elif event.get("type") == "payment":
+            lines.append(f"  {event.get('method', '').title()}: {event.get('amount')} ETB")
+            if event.get("reference"):
+                lines.append(f"  Ref: {event.get('reference')}")
+        elif event.get("type") == "status_change":
+            lines.append(f"  By: {event.get('changed_by')}")
+            if event.get("note"):
+                lines.append(f"  Note: {event.get('note')}")
+        elif event.get("type") == "income_entry":
+            lines.append(f"  Income: {event.get('amount')} ETB ({event.get('category')})")
+        elif event.get("type") == "expense_entry":
+            lines.append(f"  Expense: {event.get('amount')} ETB ({event.get('category')})")
+
+    await message.reply_text("\n".join(lines))
+
+
+async def ticket_command(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+) -> None:
+    """Usage: /ticket <request_id> - starts ticket details recording flow"""
+    message = update.effective_message
+    if not message:
+        return
+
+    args = context.args
+    if not args:
+        await message.reply_text(
+            "Usage: /ticket <request_id>\n"
+            "Example: /ticket 123"
+        )
+        return
+
+    try:
+        request_id = int(args[0])
+    except ValueError:
+        await message.reply_text("Invalid request ID. Must be a number.")
+        return
+
+    telegram_id = get_telegram_id(update)
+    if not telegram_id:
+        return
+
+    profile = await load_context(update, context)
+    if not profile:
+        return
+
+    if not has_permission(profile, "requests.manage_ticketing"):
+        await message.reply_text("You do not have permission to record ticket details.")
+        return
+
+    context.user_data["ticket_request_id"] = request_id
+    context.user_data["flow"] = "ticket_number"
+
+    await message.reply_text(
+        "RECORD TICKET DETAILS\n\n"
+        "Enter the ticket number:",
+        reply_markup=navigation_keyboard(),
+    )
+
+
+async def payments_command(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+) -> None:
+    """Usage: /payments <request_id> - shows payments for a request"""
+    message = update.effective_message
+    if not message:
+        return
+
+    args = context.args
+    if not args:
+        await message.reply_text(
+            "Usage: /payments <request_id>\n"
+            "Example: /payments 123"
+        )
+        return
+
+    try:
+        request_id = int(args[0])
+    except ValueError:
+        await message.reply_text("Invalid request ID. Must be a number.")
+        return
+
+    telegram_id = get_telegram_id(update)
+    if not telegram_id:
+        return
+
+    profile = await load_context(update, context)
+    if not profile:
+        return
+
+    if not has_permission(profile, "requests.read"):
+        await message.reply_text("You do not have permission to view payments.")
+        return
+
+    api = get_api(context)
+    payments = await api.get_service_request_payments(telegram_id, request_id)
+
+    if not payments:
+        await message.reply_text(f"No payments recorded for request #{request_id}.")
+        return
+
+    lines = [f"PAYMENTS FOR REQUEST #{request_id}\n"]
+    for p in payments:
+        lines.append(
+            f"• {p.get('payment_type', '').title()}: {p.get('amount')} ETB "
+            f"({p.get('payment_method', '').replace('_', ' ').title()})"
+        )
+        if p.get("reference"):
+            lines.append(f"  Ref: {p['reference']}")
+        if p.get("recorder_name"):
+            lines.append(f"  By: {p['recorder_name']}")
+        lines.append(f"  Date: {format_request_datetime(p.get('received_at'))}")
+
+    await message.reply_text("\n".join(lines))

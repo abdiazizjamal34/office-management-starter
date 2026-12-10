@@ -24,6 +24,9 @@ from .handlers import (
     handle_text,
     service_callback,
     staff_callback,
+    progress_command,
+    ticket_command,
+    payments_command,
 )
 
 
@@ -78,6 +81,9 @@ def build_application() -> Application:
     application.add_handler(CommandHandler("health", health_command))
     application.add_handler(CommandHandler("link", link_command))
     application.add_handler(CommandHandler("me", me_command))
+    application.add_handler(CommandHandler("progress", progress_command))
+    application.add_handler(CommandHandler("ticket", ticket_command))
+    application.add_handler(CommandHandler("payments", payments_command))
 
     # Handle service catalogue and customer selection buttons.
     application.add_handler(
@@ -107,6 +113,9 @@ async def register_bot_commands(application: Application) -> None:
         BotCommand("health", "Check platform API"),
         BotCommand("link", "Link your platform account"),
         BotCommand("me", "View your profile"),
+        BotCommand("progress", "View request progress timeline"),
+        BotCommand("ticket", "Record ticket details"),
+        BotCommand("payments", "Record payment"),
     ])
 
 

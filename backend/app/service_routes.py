@@ -1,4 +1,3 @@
-
 import json
 from decimal import Decimal
 
@@ -8,6 +7,7 @@ from psycopg.errors import UniqueViolation
 from app.database import get_connection
 from app.dependencies import current_user, require_permission
 from app.schemas import (
+    ServiceCategory,
     ServiceCreate,
     ServiceUpdate,
     ServiceRequirementCreate,
@@ -16,8 +16,6 @@ from app.schemas import (
 router = APIRouter(prefix="/api/services", tags=["Services"])
 
 CURRENCY = "ETB"
-
-
 
 
 def write_audit(
@@ -54,8 +52,9 @@ def write_audit(
 def get_service_or_404(conn, service_id: int, organization_id: int):
     service = conn.execute(
         """
-        SELECT id, organization_id, name, description, price,
-               currency, estimated_days, is_active,
+        SELECT id, organization_id, name, description, category,
+               base_price, buy_price, sell_price, currency,
+               estimated_days, is_active,
                created_at, updated_at
         FROM services
         WHERE id = %s AND organization_id = %s
@@ -89,6 +88,11 @@ def get_requirements(conn, service_id: int, organization_id: int):
 
 def service_response(conn, service, organization_id: int):
     result = dict(service)
+    # Compute commission for ticketing services
+    if result.get("buy_price") is not None and result.get("sell_price") is not None:
+        result["commission"] = result["sell_price"] - result["buy_price"]
+    else:
+        result["commission"] = None
     result["requirements"] = get_requirements(
         conn,
         service["id"],
@@ -99,36 +103,34 @@ def service_response(conn, service, organization_id: int):
 
 @router.get("")
 def list_services(
+    category: ServiceCategory | None = Query(default=None),
     include_inactive: bool = Query(default=False),
     user: dict = Depends(require_permission("services.read")),
 ):
     organization_id = user["organization_id"]
 
     with get_connection() as conn:
-        if include_inactive:
-            rows = conn.execute(
-                """
-                SELECT id, name, description, price, currency,
-                       estimated_days, is_active, created_at, updated_at
-                FROM services
-                WHERE organization_id = %s
-                ORDER BY name ASC
-                """,
-                (organization_id,),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                """
-                SELECT id, name, description, price, currency,
-                       estimated_days, is_active, created_at, updated_at
-                FROM services
-                WHERE organization_id = %s AND is_active = TRUE
-                ORDER BY name ASC
-                """,
-                (organization_id,),
-            ).fetchall()
+        base_query = """
+            SELECT id, name, description, category,
+                   base_price, buy_price, sell_price, currency,
+                   estimated_days, is_active, created_at, updated_at
+            FROM services
+            WHERE organization_id = %s
+        """
+        params = [organization_id]
 
-        return [dict(row) for row in rows]
+        if category:
+            base_query += " AND category = %s"
+            params.append(category.value)
+
+        if not include_inactive:
+            base_query += " AND is_active = TRUE"
+
+        base_query += " ORDER BY name ASC"
+
+        rows = conn.execute(base_query, params).fetchall()
+
+    return [dict(row) for row in rows]
 
 
 @router.post("", status_code=status.HTTP_201_CREATED)
@@ -146,20 +148,27 @@ def create_service(
                     organization_id,
                     name,
                     description,
-                    price,
+                    category,
+                    base_price,
+                    buy_price,
+                    sell_price,
                     currency,
                     estimated_days,
                     created_by
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s)
-                RETURNING id, name, description, price, currency,
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                RETURNING id, name, description, category,
+                          base_price, buy_price, sell_price, currency,
                           estimated_days, is_active, created_at, updated_at
                 """,
                 (
                     organization_id,
                     payload.name.strip(),
                     payload.description,
-                    payload.price,
+                    payload.category.value,
+                    payload.base_price,
+                    payload.buy_price,
+                    payload.sell_price,
                     CURRENCY,
                     payload.estimated_days,
                     user["id"],
@@ -172,10 +181,16 @@ def create_service(
                 "service.created",
                 "service",
                 row["id"],
-                {"name": row["name"], "price": str(row["price"])},
+                {
+                    "name": row["name"],
+                    "category": row["category"],
+                    "base_price": str(row["base_price"]),
+                    "buy_price": str(row["buy_price"]) if row["buy_price"] else None,
+                    "sell_price": str(row["sell_price"]) if row["sell_price"] else None,
+                },
             )
 
-            return dict(row)
+            return service_response(conn, row, organization_id)
 
     except UniqueViolation:
         raise HTTPException(
@@ -217,10 +232,10 @@ def update_service(
         )
 
     if any(
-    value is None
-    for field, value in changes.items()
-    if field != "estimated_days"
-):
+        value is None
+        for field, value in changes.items()
+        if field != "estimated_days"
+    ):
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="Update fields cannot be null",
@@ -230,13 +245,19 @@ def update_service(
     allowed_columns = {
         "name": "name",
         "description": "description",
-        "price": "price",
+        "category": "category",
+        "base_price": "base_price",
+        "buy_price": "buy_price",
+        "sell_price": "sell_price",
         "estimated_days": "estimated_days",
         "is_active": "is_active",
     }
 
     if "name" in changes:
         changes["name"] = changes["name"].strip()
+
+    if "category" in changes:
+        changes["category"] = changes["category"].value
 
     assignments = []
     values = []
@@ -255,6 +276,24 @@ def update_service(
 
     try:
         with get_connection() as conn:
+            # Check if category is being changed and if requests exist
+            if "category" in changes:
+                existing = conn.execute(
+                    "SELECT category FROM services WHERE id = %s AND organization_id = %s",
+                    (service_id, organization_id),
+                ).fetchone()
+                if existing and existing["category"] != changes["category"]:
+                    # Check for existing requests
+                    req_count = conn.execute(
+                        "SELECT COUNT(*) as cnt FROM service_requests WHERE service_id = %s AND organization_id = %s",
+                        (service_id, organization_id),
+                    ).fetchone()
+                    if req_count and req_count["cnt"] > 0:
+                        raise HTTPException(
+                            status_code=status.HTTP_409_CONFLICT,
+                            detail="Cannot change category: service has existing requests",
+                        )
+
             get_service_or_404(conn, service_id, organization_id)
 
             values.extend([service_id, organization_id])
@@ -264,7 +303,8 @@ def update_service(
                 UPDATE services
                 SET {", ".join(assignments)}
                 WHERE id = %s AND organization_id = %s
-                RETURNING id, name, description, price, currency,
+                RETURNING id, name, description, category,
+                          base_price, buy_price, sell_price, currency,
                           estimated_days, is_active, created_at, updated_at
                 """,
                 values,
@@ -279,7 +319,7 @@ def update_service(
                 {"updated_fields": list(changes.keys())},
             )
 
-            return dict(row)
+            return service_response(conn, row, organization_id)
 
     except UniqueViolation:
         raise HTTPException(

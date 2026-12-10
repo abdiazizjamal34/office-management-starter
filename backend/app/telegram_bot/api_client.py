@@ -184,18 +184,28 @@ class PlatformAPI:
         telegram_id: int,
         customer_id: int,
         service_id: int,
+        quoted_price: str,
         notes: str = "",
         assigned_to: int | None = None,
+        from_city: str | None = None,
+        to_city: str | None = None,
     ) -> dict:
+        payload = {
+            "customer_id": customer_id,
+            "service_id": service_id,
+            "assigned_to": assigned_to,
+            "notes": notes,
+            "quoted_price": quoted_price,
+        }
+        if from_city:
+            payload["from_city"] = from_city
+        if to_city:
+            payload["to_city"] = to_city
+
         return await self._request(
             "POST",
             f"/api/telegram/bot/{telegram_id}/service-requests",
-            payload={
-                "customer_id": customer_id,
-                "service_id": service_id,
-                "assigned_to": assigned_to,
-                "notes": notes,
-            },
+            payload=payload,
         )
 
     async def get_service_request(
@@ -255,4 +265,106 @@ class PlatformAPI:
             "PATCH",
             f"/api/telegram/bot/{telegram_id}/services/{service_id}",
             payload=updates,
+        )
+
+    # Ticketing
+    async def update_service_request_ticketing(
+        self,
+        telegram_id: int,
+        request_id: int,
+        ticket_number: str,
+        buy_price: str,
+        sell_price: str,
+        invoice_ref: str | None = None,
+    ) -> dict:
+        return await self._request(
+            "PATCH",
+            f"/api/telegram/bot/{telegram_id}/service-requests/{request_id}/ticketing",
+            payload={
+                "ticket_number": ticket_number,
+                "buy_price": buy_price,
+                "sell_price": sell_price,
+                "invoice_ref": invoice_ref,
+            },
+        )
+
+    # Payments
+    async def create_service_request_payment(
+        self,
+        telegram_id: int,
+        request_id: int,
+        amount: str,
+        payment_type: str,
+        payment_method: str = "cash",
+        reference: str | None = None,
+    ) -> dict:
+        return await self._request(
+            "POST",
+            f"/api/telegram/bot/{telegram_id}/service-requests/{request_id}/payments",
+            payload={
+                "amount": amount,
+                "payment_type": payment_type,
+                "payment_method": payment_method,
+                "reference": reference,
+            },
+        )
+
+    async def get_service_request_payments(
+        self,
+        telegram_id: int,
+        request_id: int,
+    ) -> list:
+        return await self._request(
+            "GET",
+            f"/api/telegram/bot/{telegram_id}/service-requests/{request_id}/payments",
+        )
+
+    async def get_financial_summary(
+        self,
+        telegram_id: int,
+        request_id: int,
+    ) -> dict:
+        return await self._request(
+            "GET",
+            f"/api/telegram/bot/{telegram_id}/service-requests/{request_id}/financial-summary",
+        )
+
+    async def get_service_request_progress(
+        self,
+        telegram_id: int,
+        request_id: int,
+    ) -> dict:
+        return await self._request(
+            "GET",
+            f"/api/telegram/bot/{telegram_id}/service-requests/{request_id}/progress",
+        )
+
+    # Service creation with category and pricing
+    async def create_service(
+        self,
+        telegram_id: int,
+        name: str,
+        description: str,
+        category: str,
+        base_price: str,
+        buy_price: str | None = None,
+        sell_price: str | None = None,
+        estimated_days: int | None = None,
+    ) -> dict:
+        payload = {
+            "name": name,
+            "description": description,
+            "category": category,
+            "base_price": base_price,
+            "estimated_days": estimated_days,
+        }
+        if buy_price is not None:
+            payload["buy_price"] = buy_price
+        if sell_price is not None:
+            payload["sell_price"] = sell_price
+
+        return await self._request(
+            "POST",
+            f"/api/telegram/bot/{telegram_id}/services",
+            payload=payload,
         )

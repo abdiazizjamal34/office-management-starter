@@ -37,6 +37,8 @@ from app.schemas import (
     ServiceUpdate,
     ServiceRequestCreate,
     ServiceRequestStatusUpdate,
+    ServiceRequestTicketingUpdate,
+    ServiceRequestPaymentCreate,
     TelegramStaffCreate,
     StaffInvitationClaim,
     StaffTelegramUsernameUpdate,
@@ -1788,3 +1790,547 @@ def bot_update_service(
             status_code=409,
             detail="A service with this name already exists",
         )
+
+
+# ============================================================
+# BOT TICKETING & PAYMENTS ENDPOINTS
+# ============================================================
+
+@router.patch(
+    "/bot/{telegram_id}/service-requests/{request_id}/ticketing",
+)
+def bot_update_service_request_ticketing(
+    telegram_id: int,
+    request_id: int,
+    payload: ServiceRequestTicketingUpdate,
+    bot_secret: str = Header(default="", alias="X-Platform-Bot-Secret"),
+):
+    authenticate_bot_request(bot_secret)
+
+    with get_connection() as conn:
+        user = get_linked_telegram_user(conn, telegram_id)
+        require_bot_permission(user, "requests.manage_ticketing")
+
+        organization_id = user["organization_id"]
+        user_id = user["id"]
+
+        request = conn.execute(
+            """
+            SELECT id, status, service_id
+            FROM service_requests
+            WHERE id = %s AND organization_id = %s
+            FOR UPDATE
+            """,
+            (request_id, organization_id),
+        ).fetchone()
+
+        if not request:
+            raise HTTPException(404, "Service request not found")
+
+        # Verify service is ticketing category
+        service = conn.execute(
+            "SELECT category FROM services WHERE id = %s AND organization_id = %s",
+            (request["service_id"], organization_id),
+        ).fetchone()
+
+        if not service or service["category"] != "ticketing":
+            raise HTTPException(400, "Ticketing details only allowed for ticketing services")
+
+        updated = conn.execute(
+            """
+            UPDATE service_requests
+            SET ticket_number = %s,
+                buy_price = %s,
+                sell_price = %s,
+                invoice_ref = %s,
+                updated_at = NOW()
+            WHERE id = %s AND organization_id = %s
+            RETURNING *
+            """,
+            (
+                payload.ticket_number.strip(),
+                payload.buy_price,
+                payload.sell_price,
+                payload.invoice_ref.strip() if payload.invoice_ref else None,
+                request_id,
+                organization_id,
+            ),
+        ).fetchone()
+
+        conn.execute(
+            """
+            INSERT INTO audit_logs (
+                organization_id, actor_user_id, action,
+                entity_type, entity_id, details
+            )
+            VALUES (%s, %s, 'service_request.ticketing_updated', 'service_request', %s, %s::jsonb)
+            """,
+            (
+                organization_id,
+                user_id,
+                str(request_id),
+                json.dumps({
+                    "source": "telegram_bot",
+                    "ticket_number": payload.ticket_number,
+                    "buy_price": str(payload.buy_price),
+                    "sell_price": str(payload.sell_price),
+                    "commission": str(payload.sell_price - payload.buy_price),
+                    "invoice_ref": payload.invoice_ref,
+                }),
+            ),
+        )
+
+        result = dict(updated)
+        result["commission"] = payload.sell_price - payload.buy_price
+        return result
+
+
+@router.post(
+    "/bot/{telegram_id}/service-requests/{request_id}/payments",
+    status_code=status.HTTP_201_CREATED,
+)
+def bot_create_service_request_payment(
+    telegram_id: int,
+    request_id: int,
+    payload: ServiceRequestPaymentCreate,
+    bot_secret: str = Header(default="", alias="X-Platform-Bot-Secret"),
+):
+    authenticate_bot_request(bot_secret)
+
+    with get_connection() as conn:
+        user = get_linked_telegram_user(conn, telegram_id)
+        require_bot_permission(user, "requests.manage_payments")
+
+        organization_id = user["organization_id"]
+        user_id = user["id"]
+
+        request = conn.execute(
+            "SELECT id, quoted_price FROM service_requests WHERE id = %s AND organization_id = %s",
+            (request_id, organization_id),
+        ).fetchone()
+
+        if not request:
+            raise HTTPException(404, "Service request not found")
+
+        if payload.received_at:
+            row = conn.execute(
+                """
+                INSERT INTO service_request_payments (
+                    request_id, organization_id, amount, currency,
+                    payment_type, payment_method, reference,
+                    received_at, recorded_by
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                RETURNING *
+                """,
+                (
+                    request_id,
+                    organization_id,
+                    payload.amount,
+                    "ETB",
+                    payload.payment_type.value,
+                    payload.payment_method.value,
+                    payload.reference,
+                    payload.received_at,
+                    user_id,
+                ),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                """
+                INSERT INTO service_request_payments (
+                    request_id, organization_id, amount, currency,
+                    payment_type, payment_method, reference,
+                    received_at, recorded_by
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, NOW(), %s)
+                RETURNING *
+                """,
+                (
+                    request_id,
+                    organization_id,
+                    payload.amount,
+                    "ETB",
+                    payload.payment_type.value,
+                    payload.payment_method.value,
+                    payload.reference,
+                    user_id,
+                ),
+            ).fetchone()
+
+        conn.execute(
+            """
+            INSERT INTO audit_logs (
+                organization_id, actor_user_id, action,
+                entity_type, entity_id, details
+            )
+            VALUES (%s, %s, 'service_request.payment_recorded', 'service_request', %s, %s::jsonb)
+            """,
+            (
+                organization_id,
+                user_id,
+                str(request_id),
+                json.dumps({
+                    "source": "telegram_bot",
+                    "amount": str(payload.amount),
+                    "payment_type": payload.payment_type.value,
+                    "payment_method": payload.payment_method.value,
+                    "reference": payload.reference,
+                }),
+            ),
+        )
+
+        result = dict(row)
+        result["recorder_name"] = user.get("full_name")
+        return result
+
+
+@router.get("/bot/{telegram_id}/service-requests/{request_id}/payments")
+def bot_list_service_request_payments(
+    telegram_id: int,
+    request_id: int,
+    bot_secret: str = Header(default="", alias="X-Platform-Bot-Secret"),
+):
+    authenticate_bot_request(bot_secret)
+
+    with get_connection() as conn:
+        user = get_linked_telegram_user(conn, telegram_id)
+        require_bot_permission(user, "requests.read")
+
+        organization_id = user["organization_id"]
+
+        request = conn.execute(
+            "SELECT id FROM service_requests WHERE id = %s AND organization_id = %s",
+            (request_id, organization_id),
+        ).fetchone()
+
+        if not request:
+            raise HTTPException(404, "Service request not found")
+
+        rows = conn.execute(
+            """
+            SELECT p.*, u.full_name as recorder_name
+            FROM service_request_payments p
+            LEFT JOIN users u ON u.id = p.recorded_by
+            WHERE p.request_id = %s AND p.organization_id = %s
+            ORDER BY p.received_at DESC
+            """,
+            (request_id, organization_id),
+        ).fetchall()
+
+        return [dict(row) for row in rows]
+
+
+@router.get("/bot/{telegram_id}/service-requests/{request_id}/financial-summary")
+def bot_get_financial_summary(
+    telegram_id: int,
+    request_id: int,
+    bot_secret: str = Header(default="", alias="X-Platform-Bot-Secret"),
+):
+    authenticate_bot_request(bot_secret)
+
+    with get_connection() as conn:
+        user = get_linked_telegram_user(conn, telegram_id)
+        require_bot_permission(user, "requests.read")
+
+        organization_id = user["organization_id"]
+
+        request = conn.execute(
+            "SELECT id, quoted_price, service_id FROM service_requests WHERE id = %s AND organization_id = %s",
+            (request_id, organization_id),
+        ).fetchone()
+
+        if not request:
+            raise HTTPException(404, "Service request not found")
+
+        # Compute financials
+        paid_row = conn.execute(
+            """
+            SELECT COALESCE(SUM(amount), 0) as total
+            FROM service_request_payments
+            WHERE request_id = %s AND organization_id = %s AND payment_type != 'refund'
+            """,
+            (request_id, organization_id),
+        ).fetchone()
+        total_paid = paid_row["total"] if paid_row else Decimal("0")
+
+        refund_row = conn.execute(
+            """
+            SELECT COALESCE(SUM(amount), 0) as total
+            FROM service_request_payments
+            WHERE request_id = %s AND organization_id = %s AND payment_type = 'refund'
+            """,
+            (request_id, organization_id),
+        ).fetchone()
+        total_refunds = refund_row["total"] if refund_row else Decimal("0")
+
+        net_paid = total_paid - total_refunds
+        quoted_price = request["quoted_price"]
+        balance_due = quoted_price - net_paid
+
+        # Commission (if ticketing)
+        commission = None
+        buy_price = None
+        sell_price = None
+        ticketing = conn.execute(
+            "SELECT buy_price, sell_price FROM service_requests WHERE id = %s",
+            (request_id,),
+        ).fetchone()
+        if ticketing and ticketing["buy_price"] is not None and ticketing["sell_price"] is not None:
+            buy_price = ticketing["buy_price"]
+            sell_price = ticketing["sell_price"]
+            commission = sell_price - buy_price
+
+        # Service category
+        service = conn.execute(
+            "SELECT category FROM services WHERE id = %s AND organization_id = %s",
+            (request["service_id"], organization_id),
+        ).fetchone()
+        service_category = service["category"] if service else "facilitation"
+
+        return {
+            "request_id": request_id,
+            "quoted_price": quoted_price,
+            "total_paid": net_paid,
+            "balance_due": balance_due,
+            "service_category": service_category,
+            "buy_price": buy_price,
+            "sell_price": sell_price,
+            "commission": commission,
+        }
+
+
+@router.get("/bot/{telegram_id}/service-requests/{request_id}/progress")
+def bot_get_service_request_progress(
+    telegram_id: int,
+    request_id: int,
+    bot_secret: str = Header(default="", alias="X-Platform-Bot-Secret"),
+):
+    authenticate_bot_request(bot_secret)
+
+    with get_connection() as conn:
+        user = get_linked_telegram_user(conn, telegram_id)
+        require_bot_permission(user, "requests.read")
+
+        organization_id = user["organization_id"]
+
+        request = conn.execute(
+            """
+            SELECT
+                sr.*,
+                creator.full_name AS creator_name,
+                assignee.full_name AS assignee_name
+            FROM service_requests sr
+            LEFT JOIN users creator ON creator.id = sr.created_by
+            LEFT JOIN users assignee ON assignee.id = sr.assigned_to
+            WHERE sr.id = %s AND sr.organization_id = %s
+            """,
+            (request_id, organization_id),
+        ).fetchone()
+
+        if not request:
+            raise HTTPException(404, "Service request not found")
+
+        # Status history
+        history = conn.execute(
+            """
+            SELECT
+                h.*,
+                u.full_name AS changed_by_name
+            FROM request_status_history h
+            LEFT JOIN users u ON u.id = h.changed_by
+            WHERE h.request_id = %s AND h.organization_id = %s
+            ORDER BY h.created_at ASC
+            """,
+            (request_id, organization_id),
+        ).fetchall()
+
+        # Payments
+        payments = conn.execute(
+            """
+            SELECT p.*, u.full_name as recorder_name
+            FROM service_request_payments p
+            LEFT JOIN users u ON u.id = p.recorded_by
+            WHERE p.request_id = %s AND p.organization_id = %s
+            ORDER BY p.received_at DESC
+            """,
+            (request_id, organization_id),
+        ).fetchall()
+
+        # Requirements
+        requirements = conn.execute(
+            """
+            SELECT id, service_id, title, description,
+                   is_required, sort_order, created_at
+            FROM service_requirements
+            WHERE service_id = %s AND organization_id = %s
+            ORDER BY sort_order ASC, id ASC
+            """,
+            (request["service_id"], organization_id),
+        ).fetchall()
+
+        # Financials
+        paid_row = conn.execute(
+            """
+            SELECT COALESCE(SUM(amount), 0) as total
+            FROM service_request_payments
+            WHERE request_id = %s AND organization_id = %s AND payment_type != 'refund'
+            """,
+            (request_id, organization_id),
+        ).fetchone()
+        total_paid = paid_row["total"] if paid_row else Decimal("0")
+
+        refund_row = conn.execute(
+            """
+            SELECT COALESCE(SUM(amount), 0) as total
+            FROM service_request_payments
+            WHERE request_id = %s AND organization_id = %s AND payment_type = 'refund'
+            """,
+            (request_id, organization_id),
+        ).fetchone()
+        total_refunds = refund_row["total"] if refund_row else Decimal("0")
+
+        net_paid = total_paid - total_refunds
+        quoted_price = request["quoted_price"]
+        balance_due = quoted_price - net_paid
+
+        commission = None
+        buy_price = None
+        sell_price = None
+        ticketing = conn.execute(
+            "SELECT buy_price, sell_price FROM service_requests WHERE id = %s",
+            (request_id,),
+        ).fetchone()
+        if ticketing and ticketing["buy_price"] is not None and ticketing["sell_price"] is not None:
+            buy_price = ticketing["buy_price"]
+            sell_price = ticketing["sell_price"]
+            commission = sell_price - buy_price
+
+        # Finance entries linked to this request
+        income_entries = conn.execute(
+            """
+            SELECT id, amount, category, description, received_at, recorded_by
+            FROM income_entries
+            WHERE request_id = %s AND organization_id = %s
+            ORDER BY received_at DESC
+            """,
+            (request_id, organization_id),
+        ).fetchall()
+
+        expense_entries = conn.execute(
+            """
+            SELECT id, amount, category, description, paid_at, recorded_by
+            FROM expense_entries
+            WHERE request_id = %s AND organization_id = %s
+            ORDER BY paid_at DESC
+            """,
+            (request_id, organization_id),
+        ).fetchall()
+
+        # Build timeline
+        timeline = []
+
+        # 1. Requirements (from service)
+        for req in requirements:
+            timeline.append({
+                "type": "requirement",
+                "timestamp": request["created_at"],
+                "title": f"Requirement: {req['title']}",
+                "description": req["description"],
+                "is_required": req["is_required"],
+                "sort_order": req["sort_order"],
+            })
+
+        # 2. Request created with quoted price
+        timeline.append({
+            "type": "quote",
+            "timestamp": request["created_at"],
+            "title": "Quoted Price Set",
+            "amount": str(quoted_price),
+            "currency": request["currency"],
+            "notes": request["notes"] or None,
+        })
+
+        # 3. Ticketing details (if any)
+        if request.get("ticket_number"):
+            timeline.append({
+                "type": "ticketing",
+                "timestamp": request["updated_at"],
+                "title": "Ticket Details Recorded",
+                "ticket_number": request["ticket_number"],
+                "from_city": request.get("from_city"),
+                "to_city": request.get("to_city"),
+                "buy_price": str(request["buy_price"]) if request.get("buy_price") else None,
+                "sell_price": str(request["sell_price"]) if request.get("sell_price") else None,
+                "commission": str(commission) if commission else None,
+                "invoice_ref": request.get("invoice_ref"),
+            })
+
+        # 4. Status history
+        for h in history:
+            timeline.append({
+                "type": "status_change",
+                "timestamp": h["created_at"],
+                "title": f"Status: {h['previous_status'] or 'created'} → {h['new_status']}",
+                "changed_by": h["changed_by_name"],
+                "note": h["note"] or None,
+            })
+
+        # 5. Payments
+        for p in payments:
+            timeline.append({
+                "type": "payment",
+                "timestamp": p["received_at"],
+                "title": f"Payment: {p['payment_type'].title()}",
+                "amount": str(p["amount"]),
+                "currency": p["currency"],
+                "method": p["payment_method"],
+                "reference": p["reference"],
+                "recorded_by": p.get("recorder_name"),
+            })
+
+        # 6. Finance entries
+        for ie in income_entries:
+            timeline.append({
+                "type": "income_entry",
+                "timestamp": ie["received_at"],
+                "title": "Income Recorded (Auto-linked)",
+                "amount": str(ie["amount"]),
+                "category": ie["category"],
+                "description": ie["description"],
+            })
+
+        for ee in expense_entries:
+            timeline.append({
+                "type": "expense_entry",
+                "timestamp": ee["paid_at"],
+                "title": "Expense Recorded (Auto-linked)",
+                "amount": str(ee["amount"]),
+                "category": ee["category"],
+                "description": ee["description"],
+            })
+
+        # Sort timeline by timestamp
+        timeline.sort(key=lambda x: x["timestamp"])
+
+        # Service category
+        service = conn.execute(
+            "SELECT category FROM services WHERE id = %s AND organization_id = %s",
+            (request["service_id"], organization_id),
+        ).fetchone()
+        service_category = service["category"] if service else "facilitation"
+
+        return {
+            "request": dict(request),
+            "service_category": service_category,
+            "financials": {
+                "quoted_price": quoted_price,
+                "total_paid": net_paid,
+                "balance_due": balance_due,
+                "buy_price": buy_price,
+                "sell_price": sell_price,
+                "commission": commission,
+            },
+            "requirements": [dict(r) for r in requirements],
+            "timeline": timeline,
+        }
