@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="referrer" content="no-referrer">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Finish staff account setup</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <style>
+    :root { color-scheme: light dark; font-family: system-ui, sans-serif; }
+    body { margin: 0; padding: 24px 16px; background: var(--tg-theme-bg-color, #f3f5f7); color: var(--tg-theme-text-color, #18212b); }
+    main { max-width: 440px; margin: 8vh auto 0; padding: 24px; border-radius: 16px; background: var(--tg-theme-secondary-bg-color, #fff); box-shadow: 0 8px 28px #0001; }
+    h1 { margin-top: 0; font-size: 1.4rem; }
+    p { line-height: 1.5; color: var(--tg-theme-hint-color, #596575); }
+    label { display: block; margin: 18px 0 6px; font-weight: 600; }
+    input { box-sizing: border-box; width: 100%; padding: 12px; border: 1px solid #9aa6b2; border-radius: 9px; background: var(--tg-theme-bg-color, #fff); color: inherit; font: inherit; }
+    button { width: 100%; margin-top: 22px; padding: 13px; border: 0; border-radius: 9px; background: var(--tg-theme-button-color, #2473c6); color: var(--tg-theme-button-text-color, #fff); font: inherit; font-weight: 700; }
+    button:disabled { opacity: .6; }
+    #status { min-height: 1.5em; margin-top: 14px; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Finish your staff account</h1>
+    <p>Choose a password to activate your account. Your password is sent directly to the platform over HTTPS and is not sent as a Telegram chat message.</p>
+    <form id="setup-form">
+      <label for="password">New password</label>
+      <input id="password" name="password" type="password" minlength="12" maxlength="200" autocomplete="new-password" required>
+      <label for="confirm-password">Confirm password</label>
+      <input id="confirm-password" name="confirm-password" type="password" minlength="12" maxlength="200" autocomplete="new-password" required>
+      <button id="submit-button" type="submit">Activate account</button>
+      <p id="status" role="status" aria-live="polite"></p>
+    </form>
+  </main>
+  <script>
+    (() => {
+      const telegram = window.Telegram && window.Telegram.WebApp;
+      const params = new URLSearchParams(window.location.search);
+      const inviteToken = params.get("invite");
+      window.history.replaceState({}, document.title, window.location.pathname);
+      const form = document.getElementById("setup-form");
+      const status = document.getElementById("status");
+      const submitButton = document.getElementById("submit-button");
+
+      if (telegram) {
+        telegram.ready();
+        telegram.expand();
+      }
+
+      form.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const password = document.getElementById("password").value;
+        const confirmation = document.getElementById("confirm-password").value;
+
+        if (!inviteToken || !telegram || !telegram.initData) {
+          status.textContent = "Open this setup page from the invitation button in your Telegram chat.";
+          return;
+        }
+        if (password !== confirmation) {
+          status.textContent = "The passwords do not match.";
+          return;
+        }
+        if (password.length < 12) {
+          status.textContent = "Use a password with at least 12 characters.";
+          return;
+        }
+
+        submitButton.disabled = true;
+        status.textContent = "Activating your account…";
+        try {
+          const response = await fetch("/api/telegram/staff-onboarding/complete", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              invite_token: inviteToken,
+              init_data: telegram.initData,
+              password
+            })
+          });
+          const result = await response.json().catch(() => ({}));
+          if (!response.ok) {
+            throw new Error(result.detail || "Setup could not be completed. Reopen the invitation from Telegram.");
+          }
+          status.textContent = "Account active. You can close this screen and return to the bot.";
+          window.setTimeout(() => telegram.close(), 1200);
+        } catch (error) {
+          status.textContent = error.message || "Setup failed. Please try again.";
+          submitButton.disabled = false;
+        }
+      });
+    })();
+  </script>
+</body>
+</html>
