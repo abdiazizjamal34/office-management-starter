@@ -24,6 +24,7 @@ from .handlers import (
     handle_text,
     service_callback,
     staff_callback,
+    ticket_callback,
     progress_command,
     ticket_command,
     payments_command,
@@ -92,6 +93,10 @@ def build_application() -> Application:
 
     application.add_handler(
         CallbackQueryHandler(service_callback, pattern=r"^svc:")
+    )
+
+    application.add_handler(
+        CallbackQueryHandler(ticket_callback, pattern=r"^ticket:")
     )
 
     # Handle ordinary text messages. Commands are excluded.

@@ -189,6 +189,8 @@ class PlatformAPI:
         assigned_to: int | None = None,
         from_city: str | None = None,
         to_city: str | None = None,
+        buy_price: str | None = None,
+        sell_price: str | None = None,
     ) -> dict:
         payload = {
             "customer_id": customer_id,
@@ -201,6 +203,10 @@ class PlatformAPI:
             payload["from_city"] = from_city
         if to_city:
             payload["to_city"] = to_city
+        if buy_price is not None:
+            payload["buy_price"] = buy_price
+        if sell_price is not None:
+            payload["sell_price"] = sell_price
 
         return await self._request(
             "POST",
@@ -240,18 +246,28 @@ class PlatformAPI:
         telegram_id: int,
         name: str,
         description: str,
-        price: str,
+        base_price: str,
+        category: str = "facilitation",
+        buy_price: str | None = None,
+        sell_price: str | None = None,
         estimated_days: int | None = None,
     ) -> dict:
+        payload = {
+            "name": name,
+            "description": description,
+            "category": category,
+            "base_price": base_price,
+            "estimated_days": estimated_days,
+        }
+        if buy_price is not None:
+            payload["buy_price"] = buy_price
+        if sell_price is not None:
+            payload["sell_price"] = sell_price
+
         return await self._request(
             "POST",
             f"/api/telegram/bot/{telegram_id}/services",
-            payload={
-                "name": name,
-                "description": description,
-                "price": price,
-                "estimated_days": estimated_days,
-            },
+            payload=payload,
         )
 
 
@@ -367,4 +383,143 @@ class PlatformAPI:
             "POST",
             f"/api/telegram/bot/{telegram_id}/services",
             payload=payload,
+        )
+
+    # ===== TICKET REQUESTS (Standalone) =====
+
+    async def get_ticket_requests(
+        self,
+        telegram_id: int,
+        status: str | None = None,
+        customer_id: int | None = None,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> list:
+        params = {"limit": limit, "offset": offset}
+        if status:
+            params["status"] = status
+        if customer_id:
+            params["customer_id"] = customer_id
+
+        return await self._request(
+            "GET",
+            f"/api/telegram/bot/{telegram_id}/ticket-requests",
+            params=params,
+        )
+
+    async def create_ticket_request(
+        self,
+        telegram_id: int,
+        customer_id: int,
+        from_city: str,
+        to_city: str,
+        buy_price: str,
+        sell_price: str,
+        travel_date: str | None = None,
+        notes: str = "",
+        airline_pnr: str | None = None,
+        ticket_number: str | None = None,
+    ) -> dict:
+        payload = {
+            "customer_id": customer_id,
+            "from_city": from_city,
+            "to_city": to_city,
+            "buy_price": buy_price,
+            "sell_price": sell_price,
+            "notes": notes,
+        }
+        if travel_date:
+            payload["travel_date"] = travel_date
+        if airline_pnr:
+            payload["airline_pnr"] = airline_pnr
+        if ticket_number:
+            payload["ticket_number"] = ticket_number
+
+        return await self._request(
+            "POST",
+            f"/api/telegram/bot/{telegram_id}/ticket-requests",
+            payload=payload,
+        )
+
+    async def get_ticket_request(
+        self,
+        telegram_id: int,
+        ticket_id: int,
+    ) -> dict:
+        return await self._request(
+            "GET",
+            f"/api/telegram/bot/{telegram_id}/ticket-requests/{ticket_id}",
+        )
+
+    async def update_ticket_request(
+        self,
+        telegram_id: int,
+        ticket_id: int,
+        updates: dict,
+    ) -> dict:
+        return await self._request(
+            "PATCH",
+            f"/api/telegram/bot/{telegram_id}/ticket-requests/{ticket_id}",
+            payload=updates,
+        )
+
+    async def update_ticket_request_status(
+        self,
+        telegram_id: int,
+        ticket_id: int,
+        new_status: str,
+        note: str = "",
+    ) -> dict:
+        return await self._request(
+            "PATCH",
+            f"/api/telegram/bot/{telegram_id}/ticket-requests/{ticket_id}/status",
+            payload={"status": new_status, "note": note},
+        )
+
+    async def get_ticket_financial_summary(
+        self,
+        telegram_id: int,
+        ticket_id: int,
+    ) -> dict:
+        return await self._request(
+            "GET",
+            f"/api/telegram/bot/{telegram_id}/ticket-requests/{ticket_id}/financial-summary",
+        )
+
+    async def create_ticket_request_payment(
+        self,
+        telegram_id: int,
+        ticket_id: int,
+        amount: str,
+        method: str = "cash",
+        currency: str = "ETB",
+        reference: str | None = None,
+        note: str = "",
+        received_at: str | None = None,
+    ) -> dict:
+        payload = {
+            "amount": amount,
+            "currency": currency,
+            "method": method,
+            "note": note,
+        }
+        if reference:
+            payload["reference"] = reference
+        if received_at:
+            payload["received_at"] = received_at
+
+        return await self._request(
+            "POST",
+            f"/api/telegram/bot/{telegram_id}/ticket-requests/{ticket_id}/payments",
+            payload=payload,
+        )
+
+    async def get_ticket_request_payments(
+        self,
+        telegram_id: int,
+        ticket_id: int,
+    ) -> list:
+        return await self._request(
+            "GET",
+            f"/api/telegram/bot/{telegram_id}/ticket-requests/{ticket_id}/payments",
         )

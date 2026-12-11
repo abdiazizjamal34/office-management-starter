@@ -22,6 +22,7 @@ BTN_PROFILE = "My Profile"
 BTN_SERVICES = "Services"
 BTN_CUSTOMERS = "Customers"
 BTN_REQUESTS = "Service Requests"
+BTN_TICKETS = "🎫 Ticket Requests"
 BTN_STAFF = "Staff Management"
 BTN_CREATE_STAFF = "Create Staff"
 BTN_LIST_STAFF = "List Staff"
@@ -45,6 +46,15 @@ BTN_EDIT_PRICE = "Edit Price"
 BTN_EDIT_DAYS = "Edit Estimated Days"
 BTN_CONFIRM_EDIT = "Confirm"
 BTN_CANCEL_EDIT = "Cancel"
+
+# Ticket Request buttons
+BTN_LIST_TICKETS = "List Tickets"
+BTN_CREATE_TICKET = "Create Ticket"
+BTN_VIEW_TICKET = "View Ticket"
+BTN_EDIT_TICKET = "Edit Ticket"
+BTN_TICKET_STATUS = "Update Status"
+BTN_TICKET_PAYMENT = "Record Payment"
+BTN_TICKET_FINANCIAL = "Financial Summary"
 
 REQUEST_STATUS_TRANSITIONS = {
     "registered": {"in_progress", "cancelled"},
@@ -71,6 +81,9 @@ def main_keyboard(permissions: list[str]) -> ReplyKeyboardMarkup:
 
     if "requests.read" in permissions or "requests.manage" in permissions:
         rows.append([BTN_REQUESTS])
+
+    if "ticket_requests.read" in permissions or "ticket_requests.manage" in permissions:
+        rows.append([BTN_TICKETS])
 
     if "users.read" in permissions or "users.manage" in permissions:
         rows.append([BTN_STAFF])
@@ -465,6 +478,114 @@ async def show_service_requests(message, api: PlatformAPI, telegram_id: int) -> 
         )
 
 
+# ============================================================
+# TICKET REQUEST HELPER FUNCTIONS
+# ============================================================
+
+async def show_ticket_requests(message, api: PlatformAPI, telegram_id: int) -> None:
+    tickets = await api.get_ticket_requests(telegram_id)
+
+    if not tickets:
+        await message.reply_text("No ticket requests found.")
+        return
+
+    await message.reply_text("LATEST TICKET REQUESTS")
+
+    for ticket in tickets[:20]:
+        customer_name = ticket.get("customer_name_snapshot") or "Unknown customer"
+        customer_id = ticket.get("customer_id") or "Not available"
+        from_city = ticket.get("from_city") or "N/A"
+        to_city = ticket.get("to_city") or "N/A"
+        sell_price = ticket.get("sell_price", "Not available")
+        buy_price = ticket.get("buy_price", "Not available")
+        commission = ticket.get("commission", "Not available")
+        currency = ticket.get("currency") or "ETB"
+        ticket_id = ticket.get("id")
+        status = ticket.get("status", "unknown")
+
+        keyboard = InlineKeyboardMarkup([[
+            InlineKeyboardButton(
+                "View details",
+                callback_data=f"ticket:view:{ticket_id}",
+            )
+        ]])
+
+        await message.reply_text(
+            f"TICKET REQUEST #{ticket_id}\n\n"
+            f"Customer: {customer_name}\n"
+            f"Customer ID: {customer_id}\n"
+            f"Route: {from_city} → {to_city}\n"
+            f"Status: {status}\n"
+            f"Buy: {buy_price} {currency}\n"
+            f"Sell: {sell_price} {currency}\n"
+            f"Commission: {commission} {currency}",
+            reply_markup=keyboard,
+        )
+
+
+async def show_ticket_request_details(
+    message,
+    api: PlatformAPI,
+    telegram_id: int,
+    ticket_id: int,
+) -> None:
+    ticket = await api.get_ticket_request(telegram_id, ticket_id)
+
+    customer_name = ticket.get("customer_name_snapshot") or "Unknown customer"
+    customer_id = ticket.get("customer_id") or "Not available"
+    customer_phone = ticket.get("customer_phone_snapshot") or "Not available"
+    from_city = ticket.get("from_city") or "N/A"
+    to_city = ticket.get("to_city") or "N/A"
+    travel_date = ticket.get("travel_date")
+    buy_price = ticket.get("buy_price")
+    sell_price = ticket.get("sell_price")
+    commission = ticket.get("commission")
+    currency = ticket.get("currency") or "ETB"
+    status = ticket.get("status", "unknown")
+    notes = ticket.get("notes") or "No notes"
+    airline_pnr = ticket.get("airline_pnr") or "Not set"
+    ticket_number = ticket.get("ticket_number") or "Not set"
+    tracking_id = ticket.get("tracking_id") or "N/A"
+    created_at = format_request_datetime(ticket.get("created_at"))
+    updated_at = format_request_datetime(ticket.get("updated_at"))
+
+    travel_date_str = "Not specified"
+    if travel_date:
+        try:
+            from datetime import datetime
+            dt = datetime.fromisoformat(travel_date.replace("Z", "+00:00"))
+            travel_date_str = dt.strftime("%Y-%m-%d %H:%M")
+        except Exception:
+            travel_date_str = travel_date
+
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton("Edit Ticket", callback_data=f"ticket:edit:{ticket_id}")],
+        [InlineKeyboardButton("Update Status", callback_data=f"ticket:status:{ticket_id}")],
+        [InlineKeyboardButton("Record Payment", callback_data=f"ticket:pay:{ticket_id}")],
+        [InlineKeyboardButton("Financial Summary", callback_data=f"ticket:financial:{ticket_id}")],
+    ])
+
+    await message.reply_text(
+        f"TICKET REQUEST #{ticket_id}\n\n"
+        f"Tracking ID: {tracking_id}\n"
+        f"Customer: {customer_name}\n"
+        f"Customer ID: {customer_id}\n"
+        f"Phone: {customer_phone}\n"
+        f"Route: {from_city} → {to_city}\n"
+        f"Travel Date: {travel_date_str}\n"
+        f"Status: {status}\n"
+        f"Buy Price: {buy_price} {currency}\n"
+        f"Sell Price: {sell_price} {currency}\n"
+        f"Commission: {commission} {currency}\n"
+        f"Airline PNR: {airline_pnr}\n"
+        f"Ticket Number: {ticket_number}\n"
+        f"Notes: {notes}\n"
+        f"Created: {created_at}\n"
+        f"Updated: {updated_at}",
+        reply_markup=keyboard,
+    )
+
+
 async def show_service_request_details(
     message,
     api: PlatformAPI,
@@ -856,10 +977,11 @@ async def handle_text(
             lines = ["SELECT A SERVICE TO EDIT\n"]
 
             for service in services[:30]:
+                base_price = service.get("base_price", service.get("price", 0))
                 lines.append(
                     f"ID: {service.get('id')}\n"
                     f"Name: {service.get('name')}\n"
-                    f"Price: {service.get('price')} "
+                    f"Base Price: {base_price} "
                     f"{service.get('currency', 'ETB')}"
                 )
 
@@ -935,6 +1057,74 @@ async def handle_text(
             "Choose a service-request operation.",
             reply_markup=submenu_keyboard(rows),
         )
+        return
+
+    if text == BTN_TICKETS:
+        if not (
+            has_permission(profile, "ticket_requests.read")
+            or has_permission(profile, "ticket_requests.manage")
+        ):
+            await message.reply_text("You do not have permission to view ticket requests.")
+            return
+        rows = [
+            [BTN_LIST_TICKETS],
+            [BTN_CREATE_TICKET],
+        ]
+        if has_permission(profile, "ticket_requests.read"):
+            rows.append([BTN_TICKET_FINANCIAL])
+        await message.reply_text(
+            "Choose a ticket request operation.",
+            reply_markup=submenu_keyboard(rows),
+        )
+        return
+
+    if text == BTN_LIST_TICKETS:
+        if not has_permission(profile, "ticket_requests.read"):
+            await message.reply_text("You do not have permission to view ticket requests.")
+            return
+        try:
+            await show_ticket_requests(message, api, telegram_id)
+        except Exception:
+            logger.exception("Unable to list ticket requests")
+            await message.reply_text("Unable to retrieve ticket requests.")
+        return
+
+    if text == BTN_CREATE_TICKET:
+        if not has_permission(profile, "ticket_requests.manage"):
+            await message.reply_text("You do not have permission to create ticket requests.")
+            return
+        # First, select a customer
+        try:
+            customers = await api.get_customers(telegram_id, limit=20)
+            if not customers:
+                await message.reply_text(
+                    "No customers found. Please create a customer first.",
+                    reply_markup=navigation_keyboard(),
+                )
+                return
+            lines = ["SELECT CUSTOMER FOR TICKET REQUEST\n"]
+            for c in customers[:15]:
+                lines.append(f"ID: {c.get('id')}\nName: {c.get('full_name')}\nPhone: {c.get('phone')}")
+            lines.append("\nEnter the customer ID.")
+            await message.reply_text(
+                "\n\n".join(lines),
+                reply_markup=navigation_keyboard(),
+            )
+            context.user_data["flow"] = "ticket_customer_select"
+        except Exception:
+            logger.exception("Unable to load customers for ticket creation")
+            await message.reply_text("Unable to load customers.")
+        return
+
+    if text == BTN_TICKET_FINANCIAL:
+        if not has_permission(profile, "ticket_requests.read"):
+            await message.reply_text("You do not have permission to view financial summary.")
+            return
+        await message.reply_text(
+            "Enter the ticket request ID to view financial summary.",
+            reply_markup=navigation_keyboard(),
+        )
+        context.user_data["flow"] = "ticket_financial_lookup"
         return
 
     if text == BTN_LIST_REQUESTS:
@@ -1309,6 +1499,8 @@ async def service_callback(
             quoted_price = context.user_data.get("request_quoted_price")
             from_city = context.user_data.get("request_from_city")
             to_city = context.user_data.get("request_to_city")
+            buy_price = context.user_data.get("request_buy_price")
+            sell_price = context.user_data.get("request_sell_price")
 
             if not customer_id or not service_id or not quoted_price:
                 await query.message.reply_text(
@@ -1324,6 +1516,8 @@ async def service_callback(
                 notes=notes,
                 from_city=from_city,
                 to_city=to_city,
+                buy_price=buy_price,
+                sell_price=sell_price,
             )
 
             for key in (
@@ -1334,6 +1528,8 @@ async def service_callback(
                 "request_quoted_price",
                 "request_from_city",
                 "request_to_city",
+                "request_buy_price",
+                "request_sell_price",
                 "request_notes_pending",
                 "customer_creation_for_request",
                 "new_customer_name",
@@ -1488,6 +1684,174 @@ async def service_callback(
             "Unable to process your selection. Please try again."
         )
 
+
+async def ticket_callback(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+) -> None:
+    query = update.callback_query
+
+    if not query or not query.data:
+        return
+
+    await query.answer()
+
+    telegram_id = get_telegram_id(update)
+    if not telegram_id:
+        return
+
+    api = get_api(context)
+    parts = query.data.split(":")
+
+    try:
+        if parts[1] == "view":
+            ticket_id = int(parts[2])
+            await show_ticket_request_details(query.message, api, telegram_id, ticket_id)
+            return
+
+        if parts[1] == "edit":
+            ticket_id = int(parts[2])
+            profile = await api.get_bot_context(telegram_id)
+            if not has_permission(profile, "ticket_requests.manage"):
+                await query.message.reply_text("You do not have permission to edit ticket requests.")
+                return
+
+            ticket = await api.get_ticket_request(telegram_id, ticket_id)
+            context.user_data["edit_ticket_id"] = ticket_id
+            context.user_data["edit_ticket_name"] = f"{ticket.get('from_city')} → {ticket.get('to_city')}"
+            context.user_data["flow"] = "ticket_edit_field"
+
+            rows = [
+                [BTN_EDIT_NAME],
+                [BTN_EDIT_DESCRIPTION],
+                [BTN_EDIT_PRICE],
+                [BTN_EDIT_DAYS],
+                [BTN_EDIT_NOTES],
+                [BTN_EDIT_TRAVEL_DATE],
+                [BTN_EDIT_AIRLINE_PNR],
+                [BTN_EDIT_TICKET_NUMBER],
+            ]
+            await query.message.reply_text(
+                f"EDIT TICKET REQUEST #{ticket_id}\n\n"
+                f"Route: {ticket.get('from_city')} → {ticket.get('to_city')}\n"
+                f"Buy: {ticket.get('buy_price')} {ticket.get('currency')}\n"
+                f"Sell: {ticket.get('sell_price')} {ticket.get('currency')}\n"
+                f"Travel Date: {ticket.get('travel_date') or 'Not specified'}\n"
+                f"Notes: {ticket.get('notes') or 'None'}\n"
+                f"Airline PNR: {ticket.get('airline_pnr') or 'None'}\n"
+                f"Ticket Number: {ticket.get('ticket_number') or 'None'}\n\n"
+                "Which field do you want to edit?",
+                reply_markup=submenu_keyboard(rows),
+            )
+            return
+
+        if parts[1] == "status":
+            ticket_id = int(parts[2])
+            profile = await api.get_bot_context(telegram_id)
+            if not has_permission(profile, "ticket_requests.manage"):
+                await query.message.reply_text("You do not have permission to update ticket status.")
+                return
+
+            ticket = await api.get_ticket_request(telegram_id, ticket_id)
+            current_status = ticket.get("status", "")
+
+            valid_transitions = {
+                "quoted": ["booked", "cancelled"],
+                "booked": ["issued", "cancelled", "quoted"],
+                "issued": ["cancelled", "refunded", "rebooked"],
+                "cancelled": ["quoted", "rebooked"],
+                "refunded": ["rebooked"],
+                "rebooked": ["booked", "cancelled"],
+            }
+            allowed_statuses = valid_transitions.get(current_status, [])
+
+            if not allowed_statuses:
+                await query.message.reply_text(
+                    f"Ticket #{ticket_id} is already {current_status} and has no available status changes."
+                )
+                return
+
+            buttons = [
+                [InlineKeyboardButton(s.title(), callback_data=f"ticket:setstatus:{ticket_id}:{s}")]
+                for s in allowed_statuses
+            ]
+            buttons.append([InlineKeyboardButton("Cancel", callback_data=f"ticket:statuscancel:{ticket_id}")])
+
+            await query.message.reply_text(
+                f"UPDATE TICKET STATUS\n\n"
+                f"Ticket: #{ticket_id}\n"
+                f"Current: {current_status}\n\n"
+                "Select new status:",
+                reply_markup=InlineKeyboardMarkup(buttons),
+            )
+            return
+
+        if parts[1] == "setstatus":
+            ticket_id = int(parts[2])
+            new_status = parts[3]
+            profile = await api.get_bot_context(telegram_id)
+            if not has_permission(profile, "ticket_requests.manage"):
+                await query.message.reply_text("You do not have permission to update ticket status.")
+                return
+
+            result = await api.update_ticket_request_status(telegram_id, ticket_id, new_status, "")
+            await query.message.reply_text(
+                f"TICKET STATUS UPDATED\n\n"
+                f"Ticket #{ticket_id}\n"
+                f"New status: {result.get('status')}",
+                reply_markup=navigation_keyboard(),
+            )
+            return
+
+        if parts[1] == "pay":
+            ticket_id = int(parts[2])
+            profile = await api.get_bot_context(telegram_id)
+            if not has_permission(profile, "ticket_requests.manage"):
+                await query.message.reply_text("You do not have permission to record payments.")
+                return
+
+            context.user_data["ticket_payment_ticket_id"] = ticket_id
+            context.user_data["flow"] = "ticket_payment_amount"
+            await query.message.reply_text(
+                "RECORD PAYMENT\n\n"
+                "Enter the payment amount in ETB:",
+                reply_markup=navigation_keyboard(),
+            )
+            return
+
+        if parts[1] == "financial":
+            ticket_id = int(parts[2])
+            profile = await api.get_bot_context(telegram_id)
+            if not has_permission(profile, "ticket_requests.read"):
+                await query.message.reply_text("You do not have permission to view financial summary.")
+                return
+
+            summary = await api.get_ticket_financial_summary(telegram_id, ticket_id)
+            await query.message.reply_text(
+                f"FINANCIAL SUMMARY\n\n"
+                f"Ticket #{ticket_id}\n"
+                f"Buy Price: {summary.get('buy_price')} {summary.get('currency')}\n"
+                f"Sell Price: {summary.get('sell_price')} {summary.get('currency')}\n"
+                f"Commission: {summary.get('commission')} {summary.get('currency')}\n"
+                f"Total Paid: {summary.get('total_paid')} {summary.get('currency')}\n"
+                f"Balance Due: {summary.get('balance_due')} {summary.get('currency')}",
+                reply_markup=navigation_keyboard(),
+            )
+            return
+
+    except httpx.HTTPStatusError as exc:
+        logger.warning("Ticket callback failed: HTTP %s", exc.response.status_code)
+        try:
+            detail = exc.response.json().get("detail")
+        except Exception:
+            detail = None
+        await query.message.reply_text(
+            detail if isinstance(detail, str) else
+            "Unable to process your selection. Check your permissions."
+        )
+    except Exception:
+        logger.exception("Ticket callback failed")
+        await query.message.reply_text("Unable to process your selection. Please try again.")
 
 
 async def continue_flow(
@@ -1783,7 +2147,7 @@ async def continue_flow(
             await message.reply_text(
                 f"EDIT SERVICE #{service_id}\n\n"
                 f"Current name: {selected['name']}\n"
-                f"Current price: {selected['price']} "
+                f"Current base price: {selected.get('base_price', selected.get('price', 0))} "
                 f"{selected.get('currency', 'ETB')}\n"
                 f"Current description: "
                 f"{selected.get('description') or 'No description'}\n"
@@ -1803,7 +2167,7 @@ async def continue_flow(
             field_map = {
                 BTN_EDIT_NAME: "name",
                 BTN_EDIT_DESCRIPTION: "description",
-                BTN_EDIT_PRICE: "price",
+                BTN_EDIT_PRICE: "base_price",
                 BTN_EDIT_DAYS: "estimated_days",
             }
 
@@ -1824,8 +2188,8 @@ async def continue_flow(
                     "Enter the new service description (maximum 3,000 characters).\n"
                     "Send - to clear the description."
                 ),
-                "price": (
-                    "Enter the new price in ETB.\n"
+                "base_price": (
+                    "Enter the new base price in ETB.\n"
                     "Example: 290 or 450.50"
                 ),
                 "estimated_days": (
@@ -1859,7 +2223,7 @@ async def continue_flow(
                     return
                 new_value = "" if value == "-" else value
 
-            elif field == "price":
+            elif field == "base_price":
                 try:
                     price = Decimal(value)
 
@@ -1875,7 +2239,7 @@ async def continue_flow(
 
                 except InvalidOperation:
                     await message.reply_text(
-                        "Invalid price. Enter a non-negative amount "
+                        "Invalid base price. Enter a non-negative amount "
                         "with up to 2 decimal places."
                     )
                     return
@@ -1960,7 +2324,7 @@ async def continue_flow(
                 "SERVICE UPDATED SUCCESSFULLY!\n\n"
                 f"Service ID: {result.get('id')}\n"
                 f"Name: {result.get('name')}\n"
-                f"Price: {result.get('price')} "
+                f"Base Price: {result.get('base_price')} "
                 f"{result.get('currency', 'ETB')}\n"
                 f"Description: {result.get('description') or 'No description'}\n"
                 f"Estimated days: "
@@ -2416,6 +2780,47 @@ async def continue_flow(
                 await message.reply_text("Enter a valid city name (2-100 characters).")
                 return
             context.user_data["request_to_city"] = value.strip()
+            context.user_data["flow"] = "request_buy_price"
+            await message.reply_text(
+                "Enter the BUY price (what airline charges us) in ETB:",
+                reply_markup=navigation_keyboard(),
+            )
+            return
+
+        if flow == "request_buy_price":
+            try:
+                buy_price = Decimal(value)
+                if buy_price <= 0:
+                    raise InvalidOperation
+                context.user_data["request_buy_price"] = str(buy_price)
+            except (InvalidOperation, ValueError):
+                await message.reply_text("Invalid price. Enter a positive amount in ETB.")
+                return
+            context.user_data["flow"] = "request_sell_price"
+            await message.reply_text(
+                "Enter the SELL price (what customer pays) in ETB:",
+                reply_markup=navigation_keyboard(),
+            )
+            return
+
+        if flow == "request_sell_price":
+            try:
+                sell_price = Decimal(value)
+                if sell_price <= 0:
+                    raise InvalidOperation
+                context.user_data["request_sell_price"] = str(sell_price)
+            except (InvalidOperation, ValueError):
+                await message.reply_text("Invalid price. Enter a positive amount in ETB.")
+                return
+
+            buy_price = Decimal(context.user_data.get("request_buy_price", "0"))
+            if sell_price < buy_price:
+                await message.reply_text(
+                    f"Sell price must be >= buy price ({buy_price} ETB). "
+                    "Enter a valid sell price."
+                )
+                return
+
             context.user_data["flow"] = "request_notes"
             await message.reply_text(
                 "Enter request notes, or send - to leave them empty.",
@@ -2423,9 +2828,428 @@ async def continue_flow(
             )
             return
 
-        # ===== TICKET DETAILS FLOW =====
+        # ===== STANDALONE TICKET REQUEST FLOW =====
 
-        if flow == "ticket_number":
+        if flow == "ticket_customer_select":
+            try:
+                customer_id = int(value)
+            except ValueError:
+                await message.reply_text("Invalid customer ID. Enter a valid number.")
+                return
+
+            try:
+                customers = await api.get_customers(telegram_id, limit=20)
+                customer = next((c for c in customers if c.get("id") == customer_id), None)
+                if not customer:
+                    await message.reply_text("Customer not found. Please enter a valid customer ID.")
+                    return
+            except Exception:
+                logger.exception("Failed to verify customer")
+                await message.reply_text("Unable to verify customer. Please try again.")
+                return
+
+            context.user_data["ticket_customer_id"] = customer_id
+            context.user_data["ticket_customer_name"] = customer.get("full_name")
+            context.user_data["flow"] = "ticket_from_city"
+
+            await message.reply_text(
+                f"CUSTOMER SELECTED\n\n"
+                f"Name: {customer.get('full_name')}\n"
+                f"Phone: {customer.get('phone')}\n\n"
+                "Enter the departure city (from):",
+                reply_markup=navigation_keyboard(),
+            )
+            return
+
+        if flow == "ticket_from_city":
+            if len(value) < 2 or len(value) > 100:
+                await message.reply_text("Enter a valid city name (2-100 characters).")
+                return
+            context.user_data["ticket_from_city"] = value.strip()
+            context.user_data["flow"] = "ticket_to_city"
+            await message.reply_text(
+                "Enter the destination city (to):",
+                reply_markup=navigation_keyboard(),
+            )
+            return
+
+        if flow == "ticket_to_city":
+            if len(value) < 2 or len(value) > 100:
+                await message.reply_text("Enter a valid city name (2-100 characters).")
+                return
+            context.user_data["ticket_to_city"] = value.strip()
+            context.user_data["flow"] = "ticket_travel_date"
+            await message.reply_text(
+                "Enter the travel date/time (YYYY-MM-DD HH:MM), or send - to skip:",
+                reply_markup=navigation_keyboard(),
+            )
+            return
+
+        if flow == "ticket_travel_date":
+            travel_date = None
+            if value != "-":
+                try:
+                    from datetime import datetime
+                    travel_date = datetime.fromisoformat(value).isoformat()
+                except ValueError:
+                    await message.reply_text(
+                        "Invalid format. Use YYYY-MM-DD HH:MM (e.g., 2026-12-25 14:30) or send - to skip."
+                    )
+                    return
+            context.user_data["ticket_travel_date"] = travel_date
+            context.user_data["flow"] = "ticket_buy_price"
+            await message.reply_text(
+                "Enter the BUY price (what airline charges you) in ETB:",
+                reply_markup=navigation_keyboard(),
+            )
+            return
+
+        if flow == "ticket_buy_price":
+            try:
+                buy_price = Decimal(value)
+                if buy_price <= 0:
+                    raise InvalidOperation
+                context.user_data["ticket_buy_price"] = str(buy_price)
+            except (InvalidOperation, ValueError):
+                await message.reply_text("Invalid price. Enter a positive amount in ETB.")
+                return
+            context.user_data["flow"] = "ticket_sell_price"
+            await message.reply_text(
+                "Enter the SELL price (what customer pays) in ETB:",
+                reply_markup=navigation_keyboard(),
+            )
+            return
+
+        if flow == "ticket_sell_price":
+            try:
+                sell_price = Decimal(value)
+                if sell_price <= 0:
+                    raise InvalidOperation
+                buy_price = Decimal(context.user_data.get("ticket_buy_price", "0"))
+                if sell_price < buy_price:
+                    await message.reply_text(
+                        f"Sell price must be >= buy price ({buy_price} ETB). "
+                        "Enter a valid sell price."
+                    )
+                    return
+                context.user_data["ticket_sell_price"] = str(sell_price)
+                commission = sell_price - buy_price
+            except (InvalidOperation, ValueError):
+                await message.reply_text("Invalid price. Enter a positive amount in ETB.")
+                return
+            context.user_data["flow"] = "ticket_notes"
+            await message.reply_text(
+                f"Commission: {commission} ETB\n\n"
+                "Enter notes for this ticket request, or send - to leave empty:",
+                reply_markup=navigation_keyboard(),
+            )
+            return
+
+        if flow == "ticket_notes":
+            notes = "" if value == "-" else value.strip()
+            customer_id = context.user_data.get("ticket_customer_id")
+            from_city = context.user_data.get("ticket_from_city")
+            to_city = context.user_data.get("ticket_to_city")
+            travel_date = context.user_data.get("ticket_travel_date")
+            buy_price = context.user_data.get("ticket_buy_price")
+            sell_price = context.user_data.get("ticket_sell_price")
+
+            if not all([customer_id, from_city, to_city, buy_price, sell_price]):
+                await message.reply_text("Session expired. Please start again.")
+                for key in (
+                    "ticket_customer_id", "ticket_customer_name", "ticket_from_city",
+                    "ticket_to_city", "ticket_travel_date", "ticket_buy_price",
+                    "ticket_sell_price", "flow"
+                ):
+                    context.user_data.pop(key, None)
+                return
+
+            try:
+                result = await api.create_ticket_request(
+                    telegram_id=telegram_id,
+                    customer_id=customer_id,
+                    from_city=from_city,
+                    to_city=to_city,
+                    buy_price=buy_price,
+                    sell_price=sell_price,
+                    travel_date=travel_date,
+                    notes=notes,
+                )
+            except httpx.HTTPStatusError as exc:
+                logger.warning("Create ticket request failed: HTTP %s", exc.response.status_code)
+                try:
+                    detail = exc.response.json().get("detail")
+                except Exception:
+                    detail = None
+                await message.reply_text(
+                    detail if isinstance(detail, str) else
+                    "Unable to create ticket request. Please try again."
+                )
+                return
+            except Exception:
+                logger.exception("Create ticket request failed")
+                await message.reply_text("Unable to create ticket request. Please try again.")
+                return
+
+            for key in (
+                "ticket_customer_id", "ticket_customer_name", "ticket_from_city",
+                "ticket_to_city", "ticket_travel_date", "ticket_buy_price",
+                "ticket_sell_price", "flow"
+            ):
+                context.user_data.pop(key, None)
+
+            commission = Decimal(str(sell_price)) - Decimal(str(buy_price))
+            await message.reply_text(
+                "TICKET REQUEST CREATED SUCCESSFULLY!\n\n"
+                f"Ticket ID: {result.get('id')}\n"
+                f"Tracking: {result.get('tracking_id')}\n"
+                f"Customer: {context.user_data.get('ticket_customer_name', '')}\n"
+                f"Route: {from_city} → {to_city}\n"
+                f"Buy: {buy_price} ETB\n"
+                f"Sell: {sell_price} ETB\n"
+                f"Commission: {commission} ETB\n"
+                f"Status: {result.get('status')}",
+                reply_markup=navigation_keyboard(),
+            )
+            await show_main_menu(update, context)
+            return
+
+        # ===== TICKET EDIT FLOW =====
+
+        if flow == "ticket_edit_field":
+            field_map = {
+                BTN_EDIT_NAME: "from_city",
+                BTN_EDIT_DESCRIPTION: "to_city",
+                BTN_EDIT_PRICE: "buy_price",
+                BTN_EDIT_DAYS: "sell_price",
+                BTN_EDIT_NOTES: "notes",
+                BTN_EDIT_TRAVEL_DATE: "travel_date",
+                BTN_EDIT_AIRLINE_PNR: "airline_pnr",
+                BTN_EDIT_TICKET_NUMBER: "ticket_number",
+            }
+
+            selected_field = field_map.get(value)
+
+            if not selected_field:
+                await message.reply_text("Please select one of the available fields.")
+                return
+
+            context.user_data["edit_ticket_field"] = selected_field
+            context.user_data["flow"] = "ticket_edit_value"
+
+            prompts = {
+                "from_city": "Enter the new departure city (from):",
+                "to_city": "Enter the new destination city (to):",
+                "buy_price": "Enter the new BUY price in ETB:",
+                "sell_price": "Enter the new SELL price in ETB:",
+                "notes": "Enter new notes, or send - to clear:",
+                "travel_date": "Enter new travel date (YYYY-MM-DD HH:MM), or send - to clear:",
+                "airline_pnr": "Enter new airline PNR, or send - to clear:",
+                "ticket_number": "Enter new ticket number, or send - to clear:",
+            }
+
+            await message.reply_text(
+                prompts.get(selected_field, "Enter the new value:"),
+                reply_markup=navigation_keyboard(),
+            )
+            return
+
+        if flow == "ticket_edit_value":
+            field = context.user_data.get("edit_ticket_field")
+            ticket_id = context.user_data.get("edit_ticket_id")
+
+            if not ticket_id or not field:
+                await message.reply_text("Session expired. Please start again.")
+                return
+
+            updates = {}
+
+            try:
+                if field in ("from_city", "to_city"):
+                    if value == "-":
+                        updates[field] = ""
+                    elif len(value) < 2 or len(value) > 100:
+                        await message.reply_text("Enter a valid city name (2-100 characters).")
+                        return
+                    else:
+                        updates[field] = value.strip()
+
+                elif field in ("buy_price", "sell_price"):
+                    if value == "-":
+                        updates[field] = None
+                    else:
+                        price = Decimal(value)
+                        if price < 0:
+                            raise InvalidOperation
+                        updates[field] = str(price)
+
+                elif field == "notes":
+                    updates[field] = "" if value == "-" else value.strip()
+
+                elif field == "travel_date":
+                    if value == "-":
+                        updates[field] = None
+                    else:
+                        try:
+                            from datetime import datetime
+                            updates[field] = datetime.fromisoformat(value).isoformat()
+                        except ValueError:
+                            await message.reply_text("Invalid format. Use YYYY-MM-DD HH:MM or send - to clear.")
+                            return
+
+                elif field in ("airline_pnr", "ticket_number"):
+                    updates[field] = "" if value == "-" else value.strip()
+
+            except (InvalidOperation, ValueError):
+                await message.reply_text("Invalid value. Please try again.")
+                return
+
+            try:
+                result = await api.update_ticket_request(telegram_id, ticket_id, updates)
+            except httpx.HTTPStatusError as exc:
+                logger.warning("Update ticket request failed: HTTP %s", exc.response.status_code)
+                try:
+                    detail = exc.response.json().get("detail")
+                except Exception:
+                    detail = None
+                await message.reply_text(
+                    detail if isinstance(detail, str) else
+                    "Unable to update ticket request."
+                )
+                return
+
+            for key in ("edit_ticket_id", "edit_ticket_name", "edit_ticket_field", "flow"):
+                context.user_data.pop(key, None)
+
+            await message.reply_text(
+                f"TICKET REQUEST #{result.get('id')} UPDATED\n\n"
+                f"Route: {result.get('from_city')} → {result.get('to_city')}\n"
+                f"Buy: {result.get('buy_price')} {result.get('currency')}\n"
+                f"Sell: {result.get('sell_price')} {result.get('currency')}\n"
+                f"Commission: {result.get('commission')} {result.get('currency')}\n"
+                f"Status: {result.get('status')}",
+                reply_markup=navigation_keyboard(),
+            )
+            await show_main_menu(update, context)
+            return
+
+        # ===== TICKET PAYMENT FLOW =====
+
+        if flow == "ticket_payment_amount":
+            try:
+                amount = Decimal(value)
+                if amount <= 0:
+                    raise InvalidOperation
+                context.user_data["ticket_payment_amount"] = str(amount)
+            except (InvalidOperation, ValueError):
+                await message.reply_text("Invalid amount. Enter a positive amount in ETB.")
+                return
+
+            context.user_data["flow"] = "ticket_payment_method"
+            await message.reply_text(
+                "Select payment method:",
+                reply_markup=submenu_keyboard([
+                    ["Cash", "Bank Transfer"],
+                    ["Card", "Mobile Money"],
+                    ["Other"],
+                ]),
+            )
+            return
+
+        if flow == "ticket_payment_method":
+            method_map = {
+                "Cash": "cash",
+                "Bank Transfer": "bank_transfer",
+                "Card": "card",
+                "Mobile Money": "mobile_money",
+                "Other": "other",
+            }
+            method = method_map.get(value)
+            if not method:
+                await message.reply_text("Choose a payment method using the buttons.")
+                return
+            context.user_data["ticket_payment_method"] = method
+            context.user_data["flow"] = "ticket_payment_reference"
+            await message.reply_text(
+                "Enter payment reference (invoice #, transaction ID), or send - to skip:",
+                reply_markup=navigation_keyboard(),
+            )
+            return
+
+        if flow == "ticket_payment_reference":
+            reference = None if value == "-" else value.strip()
+            ticket_id = context.user_data.get("ticket_payment_ticket_id")
+            amount = context.user_data.get("ticket_payment_amount")
+            method = context.user_data.get("ticket_payment_method")
+
+            if not all([ticket_id, amount, method]):
+                await message.reply_text("Session expired. Please start again.")
+                return
+
+            try:
+                result = await api.create_ticket_request_payment(
+                    telegram_id=telegram_id,
+                    ticket_id=ticket_id,
+                    amount=amount,
+                    method=method,
+                    reference=reference,
+                )
+            except httpx.HTTPStatusError as exc:
+                logger.warning("Record ticket payment failed: HTTP %s", exc.response.status_code)
+                try:
+                    detail = exc.response.json().get("detail")
+                except Exception:
+                    detail = None
+                await message.reply_text(
+                    detail if isinstance(detail, str) else
+                    "Unable to record payment."
+                )
+                return
+
+            for key in ("ticket_payment_ticket_id", "ticket_payment_amount", "ticket_payment_method", "flow"):
+                context.user_data.pop(key, None)
+
+            await message.reply_text(
+                "PAYMENT RECORDED SUCCESSFULLY!\n\n"
+                f"Amount: {amount} ETB\n"
+                f"Method: {method.replace('_', ' ').title()}\n"
+                f"Reference: {reference or 'N/A'}",
+                reply_markup=navigation_keyboard(),
+            )
+            await show_main_menu(update, context)
+            return
+
+        # ===== TICKET FINANCIAL LOOKUP =====
+
+        if flow == "ticket_financial_lookup":
+            try:
+                ticket_id = int(value)
+            except ValueError:
+                await message.reply_text("Invalid ticket ID. Enter a valid number.")
+                return
+
+            try:
+                summary = await api.get_ticket_financial_summary(telegram_id, ticket_id)
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code == 404:
+                    await message.reply_text("Ticket request not found.")
+                    return
+                raise
+
+            await message.reply_text(
+                f"FINANCIAL SUMMARY\n\n"
+                f"Ticket #{ticket_id}\n"
+                f"Buy Price: {summary.get('buy_price')} {summary.get('currency')}\n"
+                f"Sell Price: {summary.get('sell_price')} {summary.get('currency')}\n"
+                f"Commission: {summary.get('commission')} {summary.get('currency')}\n"
+                f"Total Paid: {summary.get('total_paid')} {summary.get('currency')}\n"
+                f"Balance Due: {summary.get('balance_due')} {summary.get('currency')}",
+                reply_markup=navigation_keyboard(),
+            )
+            await show_main_menu(update, context)
+            return
+
+        # ===== TICKET DETAILS FLOW =====
             if len(value) < 1 or len(value) > 50:
                 await message.reply_text("Enter a valid ticket number (1-50 characters).")
                 return

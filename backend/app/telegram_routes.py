@@ -442,7 +442,7 @@ def get_bot_services(
                 id,
                 name,
                 description,
-                price,
+                base_price,
                 currency,
                 estimated_days,
                 is_active
@@ -762,7 +762,7 @@ def bot_create_service_request(
 
         service = conn.execute(
             """
-            SELECT id, name, price, currency
+            SELECT id, name, base_price, currency, category
             FROM services
             WHERE id = %s
               AND organization_id = %s
@@ -773,6 +773,20 @@ def bot_create_service_request(
 
         if not service:
             raise HTTPException(404, "Active service not found")
+
+        # Validate ticketing prices if service is ticketing
+        service_category = service["category"]
+        if service_category == "ticketing":
+            if payload.buy_price is None or payload.sell_price is None:
+                raise HTTPException(
+                    422,
+                    "Ticketing services require buy_price and sell_price",
+                )
+            if payload.sell_price < payload.buy_price:
+                raise HTTPException(
+                    422,
+                    "sell_price must be >= buy_price",
+                )
 
         assigned_to = payload.assigned_to
 
@@ -819,11 +833,16 @@ def bot_create_service_request(
                 status,
                 notes,
                 created_by,
-                assigned_to
+                assigned_to,
+                from_city,
+                to_city,
+                buy_price,
+                sell_price
             )
             VALUES (
                 %s, %s, %s, %s, %s, %s, %s,
-                %s, %s, 'registered', %s, %s, %s
+                %s, %s, 'registered', %s, %s, %s,
+                %s, %s, %s, %s
             )
             RETURNING *
             """,
@@ -835,11 +854,15 @@ def bot_create_service_request(
                 customer["full_name"],
                 customer["phone"],
                 service["name"],
-                service["price"],
+                service["base_price"],
                 service["currency"],
                 payload.notes.strip(),
                 user_id,
                 assigned_to,
+                payload.from_city,
+                payload.to_city,
+                payload.buy_price,
+                payload.sell_price,
             ),
         ).fetchone()
 
@@ -1072,7 +1095,7 @@ def bot_create_service(
                     organization_id,
                     name,
                     description,
-                    price,
+                    base_price,
                     currency,
                     estimated_days,
                     created_by
@@ -1082,7 +1105,7 @@ def bot_create_service(
                     id,
                     name,
                     description,
-                    price,
+                    base_price,
                     currency,
                     estimated_days,
                     is_active,
@@ -1092,7 +1115,8 @@ def bot_create_service(
                 (
                     user["organization_id"],
                     payload.name.strip(),
-                    payload.description.strip() if payload.description else None,                    payload.price,
+                    payload.description or "",
+                    payload.base_price,
                     payload.estimated_days,
                     user["id"],
                 ),
@@ -1116,7 +1140,7 @@ def bot_create_service(
                     str(row["id"]),
                     json.dumps({
                         "name": row["name"],
-                        "price": str(row["price"]),
+                        "base_price": str(row["base_price"]),
                         "source": "telegram_bot",
                     }),
                 ),
@@ -1690,7 +1714,7 @@ def bot_update_service(
     allowed_columns = {
         "name": "name",
         "description": "description",
-        "price": "price",
+        "base_price": "base_price",
         "estimated_days": "estimated_days",
         "is_active": "is_active",
     }
@@ -1747,7 +1771,7 @@ def bot_update_service(
                     id,
                     name,
                     description,
-                    price,
+                    base_price,
                     currency,
                     estimated_days,
                     is_active,

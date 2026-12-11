@@ -241,6 +241,14 @@ class ServiceRequestCreate(BaseModel):
     # Ticketing-specific (required if service.category == ticketing)
     from_city: str | None = Field(default=None, max_length=100)
     to_city: str | None = Field(default=None, max_length=100)
+    buy_price: Decimal | None = Field(default=None, ge=0, max_digits=14, decimal_places=2)
+    sell_price: Decimal | None = Field(default=None, ge=0, max_digits=14, decimal_places=2)
+
+    @model_validator(mode="after")
+    def validate_ticketing_prices(self) -> "ServiceRequestCreate":
+        # Note: We can't validate category here since it's not in this model.
+        # Validation happens at the API endpoint after fetching the service.
+        return self
 
 
 class ServiceRequestTicketingUpdate(BaseModel):
@@ -343,5 +351,130 @@ class ServiceRequestStatusUpdate(BaseModel):
         "ready",
         "completed",
         "cancelled",
+    ]
+    note: str = Field(default="", max_length=2000)
+
+
+# ============================================================
+# TICKET REQUESTS (Standalone - no service dependency)
+# ============================================================
+
+class TicketRequestCreate(BaseModel):
+    customer_id: int
+    from_city: str = Field(min_length=2, max_length=100)
+    to_city: str = Field(min_length=2, max_length=100)
+    travel_date: datetime | None = None
+    buy_price: Decimal = Field(ge=0, max_digits=14, decimal_places=2)
+    sell_price: Decimal = Field(ge=0, max_digits=14, decimal_places=2)
+    notes: str = Field(default="", max_length=3000)
+    airline_pnr: str | None = Field(default=None, max_length=50)
+    ticket_number: str | None = Field(default=None, max_length=50)
+
+    @model_validator(mode="after")
+    def validate_prices(self) -> "TicketRequestCreate":
+        if self.sell_price < self.buy_price:
+            raise ValueError("sell_price must be >= buy_price")
+        return self
+
+
+class TicketRequestUpdate(BaseModel):
+    from_city: str | None = Field(default=None, min_length=2, max_length=100)
+    to_city: str | None = Field(default=None, min_length=2, max_length=100)
+    travel_date: datetime | None = None
+    buy_price: Decimal | None = Field(default=None, ge=0, max_digits=14, decimal_places=2)
+    sell_price: Decimal | None = Field(default=None, ge=0, max_digits=14, decimal_places=2)
+    notes: str | None = Field(default=None, max_length=3000)
+    airline_pnr: str | None = Field(default=None, max_length=50)
+    ticket_number: str | None = Field(default=None, max_length=50)
+    status: Literal[
+        "quoted",
+        "booked",
+        "issued",
+        "cancelled",
+        "refunded",
+        "rebooked",
+    ] | None = None
+
+    @model_validator(mode="after")
+    def validate_prices(self) -> "TicketRequestUpdate":
+        if self.buy_price is not None and self.sell_price is not None:
+            if self.sell_price < self.buy_price:
+                raise ValueError("sell_price must be >= buy_price")
+        return self
+
+
+class TicketRequestOutput(BaseModel):
+    id: int
+    tracking_id: str
+    customer_id: int
+    customer_name_snapshot: str
+    customer_phone_snapshot: str
+    from_city: str
+    to_city: str
+    travel_date: datetime | None
+    buy_price: Decimal
+    sell_price: Decimal
+    commission: Decimal
+    currency: str
+    status: str
+    notes: str
+    airline_pnr: str | None
+    ticket_number: str | None
+    created_by: int | None
+    assigned_to: int | None
+    created_at: datetime
+    updated_at: datetime
+    completed_at: datetime | None
+
+    model_config = ConfigDict(from_attributes=True)
+
+    @property
+    def computed_commission(self) -> Decimal:
+        return self.sell_price - self.buy_price
+
+
+class TicketRequestPaymentCreate(BaseModel):
+    amount: Decimal = Field(gt=0, max_digits=14, decimal_places=2)
+    currency: str = "ETB"
+    method: Literal["cash", "card", "bank_transfer", "mobile_money", "other"] = "cash"
+    reference: str | None = Field(default=None, max_length=100)
+    note: str = Field(default="", max_length=1000)
+    received_at: datetime | None = None
+
+
+class TicketRequestPaymentOutput(BaseModel):
+    id: int
+    ticket_id: int
+    customer_id: int
+    amount: Decimal
+    currency: str
+    method: str
+    reference: str | None
+    note: str
+    received_by: int | None
+    received_at: datetime
+    created_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class TicketRequestFinancialSummary(BaseModel):
+    ticket_id: int
+    buy_price: Decimal
+    sell_price: Decimal
+    commission: Decimal
+    total_paid: Decimal
+    balance_due: Decimal
+    currency: str = "ETB"
+
+
+class TicketRequestStatusUpdate(BaseModel):
+    status: Literal[
+        "quoted",
+        "booked",
+        "issued",
+        "cancelled",
+        "refunded",
+        "rebooked",
     ]
     note: str = Field(default="", max_length=2000)

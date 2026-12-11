@@ -14,11 +14,15 @@ from app.telegram_routes import router as telegram_router
 from app.service_routes import router as service_router
 from app.customer_routes import router as customer_router
 from app.request_routes import router as request_router
+from app.ticket_routes import router as ticket_router
+from app.telegram_ticket_routes import router as telegram_ticket_router
 app = FastAPI(title="Office Management Platform API", version="0.1.0")
 app.include_router(telegram_router)
 app.include_router(service_router)
 app.include_router(customer_router)
 app.include_router(request_router)
+app.include_router(ticket_router)
+app.include_router(telegram_ticket_router)
 
 
 @app.get("/telegram/staff-setup", include_in_schema=False)
@@ -32,7 +36,7 @@ app.add_middleware(
     allow_origins=["http://localhost:5173"],
     allow_credentials=True,
     allow_methods=["GET", "POST", "PATCH", "DELETE"],
-    allow_headers=["Authorization", "Content-Type"],
+    allow_headers=["Authorization", "Content-Type", "X-Platform-Bot-Secret"],
 )
 
 
