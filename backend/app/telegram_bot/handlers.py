@@ -40,10 +40,21 @@ BTN_TICKET_DETAILS = "Record Ticket Details"
 BTN_VIEW_SERVICES = "View Services"
 BTN_ADD_SERVICE = "Add Service"
 BTN_EDIT_SERVICE = "Edit Service"
+# Service editing buttons
 BTN_EDIT_NAME = "Edit Name"
 BTN_EDIT_DESCRIPTION = "Edit Description"
-BTN_EDIT_PRICE = "Edit Price"
+BTN_EDIT_PRICE = "Edit Base Price"
 BTN_EDIT_DAYS = "Edit Estimated Days"
+
+# Ticket editing buttons
+BTN_TICKET_EDIT_FROM_CITY = "Edit Departure City"
+BTN_TICKET_EDIT_TO_CITY = "Edit Destination City"
+BTN_TICKET_EDIT_BUY_PRICE = "Edit Buy Price"
+BTN_TICKET_EDIT_SELL_PRICE = "Edit Sell Price"
+BTN_TICKET_EDIT_NOTES = "Edit Notes"
+BTN_TICKET_EDIT_TRAVEL_DATE = "Edit Travel Date"
+BTN_TICKET_EDIT_AIRLINE_PNR = "Edit Airline PNR"
+BTN_TICKET_EDIT_TICKET_NUMBER = "Edit Ticket Number"
 BTN_CONFIRM_EDIT = "Confirm"
 BTN_CANCEL_EDIT = "Cancel"
 
@@ -1102,15 +1113,41 @@ async def handle_text(
                     reply_markup=navigation_keyboard(),
                 )
                 return
-            lines = ["SELECT CUSTOMER FOR TICKET REQUEST\n"]
-            for c in customers[:15]:
-                lines.append(f"ID: {c.get('id')}\nName: {c.get('full_name')}\nPhone: {c.get('phone')}")
-            lines.append("\nEnter the customer ID.")
+            
+            keyboard_rows = []
+            for customer in customers[:15]:
+                customer_id = customer.get("id")
+                customer_name = customer.get("full_name", "Unnamed")
+                customer_phone = customer.get("phone", "")
+                
+                keyboard_rows.append([
+                    InlineKeyboardButton(
+                        f"{customer_name} ({customer_phone})",
+                        callback_data=f"ticket:customer:{customer_id}",
+                    )
+                ])
+            
+            keyboard_rows.append([
+                InlineKeyboardButton(
+                    "Search Customer",
+                    callback_data="ticket:search",
+                )
+            ])
+            
+            if has_permission(profile, "customers.manage"):
+                keyboard_rows.append([
+                    InlineKeyboardButton(
+                        "Create New Customer",
+                        callback_data="ticket:create",
+                    )
+                ])
+            
             await message.reply_text(
-                "\n\n".join(lines),
-                reply_markup=navigation_keyboard(),
+                "CREATE TICKET REQUEST\n\n"
+                "Select the customer who needs this ticket, "
+                "or search/create a customer.",
+                reply_markup=InlineKeyboardMarkup(keyboard_rows),
             )
-            context.user_data["flow"] = "ticket_customer_select"
         except Exception:
             logger.exception("Unable to load customers for ticket creation")
             await message.reply_text("Unable to load customers.")
@@ -1722,14 +1759,14 @@ async def ticket_callback(
             context.user_data["flow"] = "ticket_edit_field"
 
             rows = [
-                [BTN_EDIT_NAME],
-                [BTN_EDIT_DESCRIPTION],
-                [BTN_EDIT_PRICE],
-                [BTN_EDIT_DAYS],
-                [BTN_EDIT_NOTES],
-                [BTN_EDIT_TRAVEL_DATE],
-                [BTN_EDIT_AIRLINE_PNR],
-                [BTN_EDIT_TICKET_NUMBER],
+                [BTN_TICKET_EDIT_FROM_CITY],
+                [BTN_TICKET_EDIT_TO_CITY],
+                [BTN_TICKET_EDIT_BUY_PRICE],
+                [BTN_TICKET_EDIT_SELL_PRICE],
+                [BTN_TICKET_EDIT_NOTES],
+                [BTN_TICKET_EDIT_TRAVEL_DATE],
+                [BTN_TICKET_EDIT_AIRLINE_PNR],
+                [BTN_TICKET_EDIT_TICKET_NUMBER],
             ]
             await query.message.reply_text(
                 f"EDIT TICKET REQUEST #{ticket_id}\n\n"
@@ -1835,6 +1872,62 @@ async def ticket_callback(
                 f"Commission: {summary.get('commission')} {summary.get('currency')}\n"
                 f"Total Paid: {summary.get('total_paid')} {summary.get('currency')}\n"
                 f"Balance Due: {summary.get('balance_due')} {summary.get('currency')}",
+                reply_markup=navigation_keyboard(),
+            )
+            return
+
+        # Select an existing customer for ticket creation
+        if parts[1] == "customer":
+            customer_id = int(parts[2])
+            
+            # Verify customer exists
+            try:
+                customers = await api.get_customers(telegram_id, limit=20)
+                customer = next((c for c in customers if c.get("id") == customer_id), None)
+                if not customer:
+                    await query.message.reply_text("Customer not found. Please try again.")
+                    return
+            except Exception:
+                logger.exception("Failed to verify customer")
+                await query.message.reply_text("Unable to verify customer. Please try again.")
+                return
+            
+            context.user_data["ticket_customer_id"] = customer_id
+            context.user_data["ticket_customer_name"] = customer.get("full_name")
+            context.user_data["flow"] = "ticket_from_city"
+            
+            await query.message.reply_text(
+                f"CUSTOMER SELECTED\n\n"
+                f"Name: {customer.get('full_name')}\n"
+                f"Phone: {customer.get('phone')}\n\n"
+                "Enter the departure city (from):",
+                reply_markup=navigation_keyboard(),
+            )
+            return
+
+        # Search for a customer for ticket creation
+        if parts[1] == "search":
+            context.user_data["flow"] = "ticket_customer_search"
+            await query.message.reply_text(
+                "Enter the customer's name or phone number to search:",
+                reply_markup=navigation_keyboard(),
+            )
+            return
+
+        # Create a new customer for ticket creation
+        if parts[1] == "create":
+            profile = await api.get_bot_context(telegram_id)
+            if not has_permission(profile, "customers.manage"):
+                await query.message.reply_text(
+                    "You do not have permission to create customers."
+                )
+                return
+            
+            context.user_data["customer_creation_for_ticket"] = True
+            context.user_data["flow"] = "customer_name"
+            await query.message.reply_text(
+                "CREATE CUSTOMER FOR TICKET REQUEST\n\n"
+                "Enter the customer's full name.",
                 reply_markup=navigation_keyboard(),
             )
             return
@@ -2613,6 +2706,25 @@ async def continue_flow(
                 )
                 return
 
+            # If customer creation started from a ticket request,
+            # continue that request instead of returning to the main menu.
+            if context.user_data.pop(
+                "customer_creation_for_ticket",
+                False,
+            ):
+                context.user_data["ticket_customer_id"] = result.get("id")
+                context.user_data["ticket_customer_name"] = result.get("full_name")
+                context.user_data["flow"] = "ticket_from_city"
+
+                await message.reply_text(
+                    "CUSTOMER SAVED SUCCESSFULLY\n\n"
+                    f"Customer: {result.get('full_name')}\n"
+                    f"Phone: {result.get('phone')}\n\n"
+                    "Enter the departure city (from):",
+                    reply_markup=navigation_keyboard(),
+                )
+                return
+
             context.user_data.pop("flow", None)
 
             result_text = (
@@ -2830,35 +2942,52 @@ async def continue_flow(
 
         # ===== STANDALONE TICKET REQUEST FLOW =====
 
-        if flow == "ticket_customer_select":
-            try:
-                customer_id = int(value)
-            except ValueError:
-                await message.reply_text("Invalid customer ID. Enter a valid number.")
+        if flow == "ticket_customer_search":
+            customers = await api.get_customers(
+                telegram_id,
+                search=value,
+                limit=20,
+            )
+
+            if not customers:
+                profile = await api.get_bot_context(telegram_id)
+                keyboard_rows = []
+
+                if has_permission(profile, "customers.manage"):
+                    keyboard_rows.append([
+                        InlineKeyboardButton(
+                            "Create New Customer",
+                            callback_data="ticket:create",
+                        )
+                    ])
+
+                await message.reply_text(
+                    "No matching customers found.",
+                    reply_markup=(
+                        InlineKeyboardMarkup(keyboard_rows)
+                        if keyboard_rows else None
+                    ),
+                )
+                context.user_data.pop("flow", None)
                 return
 
-            try:
-                customers = await api.get_customers(telegram_id, limit=20)
-                customer = next((c for c in customers if c.get("id") == customer_id), None)
-                if not customer:
-                    await message.reply_text("Customer not found. Please enter a valid customer ID.")
-                    return
-            except Exception:
-                logger.exception("Failed to verify customer")
-                await message.reply_text("Unable to verify customer. Please try again.")
-                return
+            keyboard_rows = []
 
-            context.user_data["ticket_customer_id"] = customer_id
-            context.user_data["ticket_customer_name"] = customer.get("full_name")
-            context.user_data["flow"] = "ticket_from_city"
+            for customer in customers:
+                keyboard_rows.append([
+                    InlineKeyboardButton(
+                        f"{customer.get('full_name')} "
+                        f"({customer.get('phone')})",
+                        callback_data=f"ticket:customer:{customer.get('id')}",
+                    )
+                ])
 
             await message.reply_text(
-                f"CUSTOMER SELECTED\n\n"
-                f"Name: {customer.get('full_name')}\n"
-                f"Phone: {customer.get('phone')}\n\n"
-                "Enter the departure city (from):",
-                reply_markup=navigation_keyboard(),
+                "Select the correct customer:",
+                reply_markup=InlineKeyboardMarkup(keyboard_rows),
             )
+
+            context.user_data.pop("flow", None)
             return
 
         if flow == "ticket_from_city":
@@ -3018,14 +3147,14 @@ async def continue_flow(
 
         if flow == "ticket_edit_field":
             field_map = {
-                BTN_EDIT_NAME: "from_city",
-                BTN_EDIT_DESCRIPTION: "to_city",
-                BTN_EDIT_PRICE: "buy_price",
-                BTN_EDIT_DAYS: "sell_price",
-                BTN_EDIT_NOTES: "notes",
-                BTN_EDIT_TRAVEL_DATE: "travel_date",
-                BTN_EDIT_AIRLINE_PNR: "airline_pnr",
-                BTN_EDIT_TICKET_NUMBER: "ticket_number",
+                BTN_TICKET_EDIT_FROM_CITY: "from_city",
+                BTN_TICKET_EDIT_TO_CITY: "to_city",
+                BTN_TICKET_EDIT_BUY_PRICE: "buy_price",
+                BTN_TICKET_EDIT_SELL_PRICE: "sell_price",
+                BTN_TICKET_EDIT_NOTES: "notes",
+                BTN_TICKET_EDIT_TRAVEL_DATE: "travel_date",
+                BTN_TICKET_EDIT_AIRLINE_PNR: "airline_pnr",
+                BTN_TICKET_EDIT_TICKET_NUMBER: "ticket_number",
             }
 
             selected_field = field_map.get(value)
